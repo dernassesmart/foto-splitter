@@ -10,6 +10,11 @@ services:
       - /volume1/photos/scan-ausgang:/data/output
       - /volume1/photos/scan-pending:/data/pending
     environment:
-      - PROMINENCE=20
-      - PADDING=0
-      - ROTATION=0
+      - BACKGROUND=auto      # auto | white | black
+      - PADDING=-3           # px, negativ = innen beschneiden
+      - SENSITIVITY=50       # 0..100
+      - MIN_AREA_PCT=0.5     # Mindestfläche eines Fotos in % des Scans
+      - ROTATION=0           # 0 | 90 | -90 | 180
+      - DESKEW=1             # 1 = begradigen
+      - DRYRUN=1             # 1 = Vorschau in der Web-UI, 0 = sofort speichern
+      - JPEG_QUALITY=95

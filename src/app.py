@@ -1,191 +1,350 @@
-import os, json, queue, threading, base64, logging, shutil
-from pathlib import Path
+"""
+app.py – Foto-Splitter: überwacht den Eingangsordner, zerlegt jeden Scan in einzelne begradigte Fotos
+und bietet eine Web-Oberfläche zum Prüfen, Nachschneiden und Speichern.
+
+Ordner (Umgebungsvariablen): INPUT_DIR (Scans rein), OUTPUT_DIR (Fotos raus), PENDING_DIR (Vorschau-Zustand).
+Verarbeitete Scans wandern nach INPUT_DIR/done.
+"""
+import base64
+import json
+import logging
+import os
+import queue
+import shutil
+import threading
+import time
+from collections import OrderedDict
 from io import BytesIO
+from pathlib import Path
+
+import cv2
 from flask import Flask, Response, jsonify, request, send_file
 from PIL import Image
-from processor import split_image
-from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
-import time
+from watchdog.observers import Observer
+
+import processor
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("foto-splitter")
 app = Flask(__name__)
 
-INPUT_DIR   = Path(os.environ.get("INPUT_DIR",   "/data/input"))
-OUTPUT_DIR  = Path(os.environ.get("OUTPUT_DIR",  "/data/output"))
+INPUT_DIR = Path(os.environ.get("INPUT_DIR", "/data/input"))
+OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", "/data/output"))
 PENDING_DIR = Path(os.environ.get("PENDING_DIR", "/data/pending"))
-for d in (INPUT_DIR, OUTPUT_DIR, PENDING_DIR):
+DONE_DIR = INPUT_DIR / "done"
+for d in (INPUT_DIR, OUTPUT_DIR, PENDING_DIR, DONE_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
-SUPPORTED = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
+SUPPORTED = processor.SUPPORTED
 
-SETTINGS = {
-    "prominence": int(os.environ.get("PROMINENCE", "20")),
-    "padding":    int(os.environ.get("PADDING",    "0")),
-    "rotation":   int(os.environ.get("ROTATION",   "0")),
-    "dryrun":     False,
+
+def _env_bool(name: str, default: bool) -> bool:
+    v = os.environ.get(name)
+    if v is None or v.strip() == "":
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "ja", "on")
+
+
+DEFAULTS = {
+    "background": os.environ.get("BACKGROUND", "auto"),
+    "min_area_pct": float(os.environ.get("MIN_AREA_PCT", "0.5")),
+    "sensitivity": int(os.environ.get("SENSITIVITY", "50")),
+    "padding": int(os.environ.get("PADDING", "-3")),
+    "rotation": int(os.environ.get("ROTATION", "0")),
+    "deskew": _env_bool("DESKEW", True),
+    "dryrun": _env_bool("DRYRUN", True),
+    "quality": int(os.environ.get("JPEG_QUALITY", "95")),
 }
+PARAM_KEYS = ("background", "min_area_pct", "sensitivity", "padding", "rotation", "deskew")
+SETTINGS_FILE = PENDING_DIR / "settings.json"
+SETTINGS = dict(DEFAULTS)
+if SETTINGS_FILE.exists():
+    try:
+        stored = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        SETTINGS.update({k: v for k, v in stored.items() if k in DEFAULTS})
+    except Exception as e:
+        logger.warning("settings.json unlesbar: %s", e)
+
+
+def save_settings() -> None:
+    SETTINGS_FILE.write_text(json.dumps(SETTINGS, indent=1), encoding="utf-8")
+
+
+def params_from(d: dict | None = None) -> processor.Params:
+    d = d or {}
+    return processor.Params.from_dict({k: d.get(k, SETTINGS[k]) for k in PARAM_KEYS})
+
 
 # ── SSE ──────────────────────────────────────────────────────────────────────
 _clients: list[queue.Queue] = []
 _clients_lock = threading.Lock()
 _log: list[dict] = []
 
-def broadcast(data: dict):
+
+def broadcast(data: dict) -> None:
+    data = {**data, "ts": time.time()}
     _log.append(data)
-    if len(_log) > 200: _log.pop(0)
+    if len(_log) > 200:
+        _log.pop(0)
     with _clients_lock:
         for q in _clients:
-            try: q.put_nowait(data)
-            except queue.Full: pass
+            try:
+                q.put_nowait(data)
+            except queue.Full:
+                pass
 
-# ── Disk-backed pending store ─────────────────────────────────────────────────
-# Each pending item is a JSON file in PENDING_DIR.
-# b64 is NOT stored on disk — regenerated on demand to save space.
+
+# ── Analyse mit Cache ────────────────────────────────────────────────────────
+# Jeder Scan wird je Datei-Stand und Parametersatz nur einmal erkannt und geschnitten.
+_cache: OrderedDict = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def analyse(src: Path, params: processor.Params) -> dict:
+    key = (str(src), src.stat().st_mtime_ns, tuple(sorted(params.to_dict().items())))
+    with _cache_lock:
+        if key in _cache:
+            _cache.move_to_end(key)
+            return _cache[key]
+    t0 = time.perf_counter()
+    img = processor.load_image(src)
+    photos = processor.detect(img, params)
+    cuts = []
+    for p in photos:
+        crop = processor.extract(img, p, params)
+        cuts.append(processor.Cut(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)), p.suffix, p))
+    ok, buf = cv2.imencode(".jpg", processor.draw_overlay(img, photos, 1100), [cv2.IMWRITE_JPEG_QUALITY, 80])
+    res = {"cuts": cuts, "photos": photos, "overlay": buf.tobytes(), "size": [img.shape[1], img.shape[0]]}
+    logger.info("%s: %d Foto(s) in %.1f s", src.name, len(photos), time.perf_counter() - t0)
+    with _cache_lock:
+        _cache[key] = res
+        while len(_cache) > 4:
+            _cache.popitem(last=False)
+    return res
+
+
+# ── Vorschau-Zustand auf Platte (ein JSON je Foto) ───────────────────────────
 _pending_lock = threading.Lock()
 
+
 def _ppath(key: str) -> Path:
-    safe = key.replace('/', '_').replace('\\', '_')
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in key)
     return PENDING_DIR / f"{safe}.json"
+
 
 def _pdisk_load(key: str) -> dict | None:
     p = _ppath(key)
-    if not p.exists(): return None
-    try: return json.loads(p.read_text())
-    except: return None
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
 
-def _pdisk_save(key: str, item: dict):
-    data = {k: v for k, v in item.items() if k != 'b64'}
-    _ppath(key).write_text(json.dumps(data))
 
-def _pdisk_delete(key: str):
+def _pdisk_save(key: str, item: dict) -> None:
+    _ppath(key).write_text(json.dumps(item), encoding="utf-8")
+
+
+def _pdisk_delete(key: str) -> None:
     p = _ppath(key)
-    if p.exists(): p.unlink()
+    if p.exists():
+        p.unlink()
 
-def _pdisk_clear_for_src(src_path: str):
+
+def _pdisk_clear_for_src(src_path: str) -> None:
     for p in list(PENDING_DIR.glob("*.json")):
+        if p == SETTINGS_FILE:
+            continue
         try:
-            item = json.loads(p.read_text())
-            if item.get("src_path") == src_path:
+            if json.loads(p.read_text(encoding="utf-8")).get("src_path") == src_path:
                 p.unlink()
-        except: pass
+        except Exception:
+            pass
+
 
 def _pdisk_list_all() -> list[dict]:
     items = []
     for p in sorted(PENDING_DIR.glob("*.json")):
+        if p == SETTINGS_FILE:
+            continue
         try:
-            item = json.loads(p.read_text())
+            item = json.loads(p.read_text(encoding="utf-8"))
             if Path(item.get("src_path", "")).exists():
                 items.append(item)
             else:
-                p.unlink()  # stale entry
-        except: pass
+                p.unlink()
+        except Exception:
+            pass
+    items.sort(key=lambda i: (i.get("src_path", ""), i.get("photo", {}).get("index", 0), i.get("key", "")))
     return items
 
-# ── Image helpers ─────────────────────────────────────────────────────────────
-def img_to_b64(pil_img, max_w=500):
+
+# ── Bildhelfer ───────────────────────────────────────────────────────────────
+def img_to_b64(pil_img: Image.Image, max_w: int = 500) -> str:
     w, h = pil_img.size
     if w > max_w:
-        pil_img = pil_img.resize((max_w, int(h * max_w / w)), Image.LANCZOS)
+        pil_img = pil_img.resize((max_w, max(1, int(h * max_w / w))), Image.LANCZOS)
     buf = BytesIO()
     pil_img.save(buf, "JPEG", quality=85)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
-def _get_crop_for_item(item: dict) -> Image.Image | None:
-    """Run split_image and return the crop for this item's suffix."""
+
+def _apply_manual_crop(img: Image.Image, mc: dict | None) -> Image.Image:
+    if not mc:
+        return img
+    iw, ih = img.size
+    cx = max(0, min(int(mc["x"]), iw - 1))
+    cy = max(0, min(int(mc["y"]), ih - 1))
+    cw = max(1, min(int(mc["w"]), iw - cx))
+    ch = max(1, min(int(mc["h"]), ih - cy))
+    return img.crop((cx, cy, cx + cw, cy + ch))
+
+
+def _crop_for_item(item: dict, with_manual: bool = True) -> Image.Image | None:
     src = Path(item["src_path"])
-    if not src.exists(): return None
-    photos = split_image(src, item["prominence"], item["padding"], item["rotation"])
-    suffix_map = {s: img for img, s in photos}
-    crop = suffix_map.get(item["suffix"])
-    if crop is None: return None
-    mc = item.get("manual_crop")
-    if mc:
-        iw, ih = crop.size
-        cx = max(0, min(mc["x"], iw-1)); cy = max(0, min(mc["y"], ih-1))
-        cw = max(1, min(mc["w"], iw-cx)); ch = max(1, min(mc["h"], ih-cy))
-        crop = crop.crop((cx, cy, cx+cw, cy+ch))
-    return crop
+    if not src.exists():
+        return None
+    res = analyse(src, params_from(item.get("params")))
+    for c in res["cuts"]:
+        if c.suffix == item["suffix"]:
+            return _apply_manual_crop(c.image, item.get("manual_crop")) if with_manual else c.image
+    return None
 
-def _make_b64(item: dict) -> str:
-    crop = _get_crop_for_item(item)
-    return img_to_b64(crop) if crop else ""
 
-# ── Core processing ───────────────────────────────────────────────────────────
-def do_split_and_store(src: Path, prominence: int, padding: int, rotation: int) -> list[str]:
-    photos = split_image(src, prominence, padding, rotation)
+# ── Verarbeitung ─────────────────────────────────────────────────────────────
+def store_pending(src: Path, params: processor.Params) -> list[str]:
+    res = analyse(src, params)
     with _pending_lock:
         _pdisk_clear_for_src(str(src))
     keys = []
-    for crop, suffix in photos:
-        key = src.stem + suffix
+    for c in res["cuts"]:
+        key = src.stem + c.suffix
         item = {
-            "key": key, "file": src.stem, "suffix": suffix,
-            "src_path": str(src), "size": list(crop.size),
-            "prominence": prominence, "padding": padding, "rotation": rotation,
+            "key": key, "file": src.stem, "suffix": c.suffix, "src_path": str(src),
+            "size": list(c.image.size), "scan_size": res["size"],
+            "params": params.to_dict(), "photo": c.photo.to_dict(), "manual_crop": None,
+            "stamp": int(time.time()),
         }
         with _pending_lock:
             _pdisk_save(key, item)
         keys.append(key)
     return keys
 
-def save_directly(src: Path, prominence: int, padding: int, rotation: int):
-    photos = split_image(src, prominence, padding, rotation)
-    if not photos:
-        broadcast({"event": "warning", "file": src.name, "msg": "Keine Fotos erkannt"})
-        return
-    saved = []
-    for crop, suffix in photos:
-        out_name = f"{src.stem}{suffix}.jpg"
-        crop.save(OUTPUT_DIR / out_name, "JPEG", quality=95)
-        saved.append(out_name)
-    done_dir = INPUT_DIR / "done"
-    done_dir.mkdir(exist_ok=True)
-    shutil.move(str(src), done_dir / src.name)
-    broadcast({"event": "done", "file": src.name, "saved": saved})
 
-# ── Watcher ───────────────────────────────────────────────────────────────────
-class SmartHandler(FileSystemEventHandler):
-    def __init__(self): self._processing = set()
+def _move_done(src: Path) -> None:
+    DONE_DIR.mkdir(exist_ok=True)
+    dest = DONE_DIR / src.name
+    i = 1
+    while dest.exists():
+        dest = DONE_DIR / f"{src.stem}_{i}{src.suffix}"
+        i += 1
+    shutil.move(str(src), dest)
+
+
+def save_directly(src: Path, params: processor.Params) -> list[str]:
+    res = analyse(src, params)
+    if not res["cuts"]:
+        broadcast({"event": "warning", "file": src.name, "msg": "Keine Fotos erkannt, Scan bleibt im Eingang"})
+        return []
+    saved = []
+    for c in res["cuts"]:
+        out_name = f"{src.stem}{c.suffix}.jpg"
+        c.image.save(OUTPUT_DIR / out_name, "JPEG", quality=int(SETTINGS["quality"]))
+        saved.append(out_name)
+    _move_done(src)
+    broadcast({"event": "done", "file": src.name, "saved": saved})
+    return saved
+
+
+def process_scan(path: Path) -> None:
+    broadcast({"event": "start", "file": path.name})
+    try:
+        params = params_from()
+        if SETTINGS["dryrun"]:
+            keys = store_pending(path, params)
+            if keys:
+                broadcast({"event": "preview", "file": path.name, "count": len(keys)})
+            else:
+                broadcast({"event": "warning", "file": path.name, "msg": "Keine Fotos erkannt"})
+        else:
+            save_directly(path, params)
+    except Exception as e:
+        logger.error("Verarbeitung %s: %s", path.name, e, exc_info=True)
+        broadcast({"event": "error", "file": path.name, "msg": str(e)})
+
+
+def _wait_stable(path: Path, timeout: float = 180.0) -> bool:
+    """Wartet, bis die Datei fertig geschrieben ist (Größe bleibt gleich, Datei lässt sich öffnen)."""
+    last, stable, t0 = -1, 0, time.time()
+    while time.time() - t0 < timeout:
+        if not path.exists():
+            return False
+        try:
+            size = path.stat().st_size
+            with open(path, "rb"):
+                pass
+        except OSError:
+            size = -1
+        if size > 0 and size == last:
+            stable += 1
+            if stable >= 2:
+                return True
+        else:
+            stable = 0
+        last = size
+        time.sleep(1.0)
+    return path.exists()
+
+
+class ScanHandler(FileSystemEventHandler):
+    def __init__(self):
+        self._busy: set[Path] = set()
+        self._lock = threading.Lock()
 
     def on_created(self, event):
-        if event.is_directory: return
-        path = Path(event.src_path)
-        if path.suffix.lower() not in SUPPORTED: return
-        if path in self._processing: return
-        self._processing.add(path)
-        threading.Thread(target=self._handle, args=(path,), daemon=True).start()
+        self._maybe(event.src_path, event.is_directory)
 
-    def _handle(self, path: Path):
+    def on_moved(self, event):
+        self._maybe(event.dest_path, event.is_directory)
+
+    def _maybe(self, path, is_dir):
+        if is_dir:
+            return
+        p = Path(path)
+        if p.suffix.lower() not in SUPPORTED or p.parent != INPUT_DIR:
+            return
+        with self._lock:
+            if p in self._busy:
+                return
+            self._busy.add(p)
+        threading.Thread(target=self._handle, args=(p,), daemon=True).start()
+
+    def _handle(self, p: Path):
         try:
-            time.sleep(1.0)
-            if not path.exists(): return
-            broadcast({"event": "start", "file": path.name})
-            if SETTINGS["dryrun"]:
-                try:
-                    keys = do_split_and_store(path,
-                        SETTINGS["prominence"], SETTINGS["padding"], SETTINGS["rotation"])
-                    if not keys:
-                        broadcast({"event": "warning", "file": path.name, "msg": "Keine Fotos erkannt"})
-                    else:
-                        broadcast({"event": "preview", "file": path.name, "count": len(keys)})
-                except Exception as e:
-                    logger.error(f"Dryrun {path.name}: {e}", exc_info=True)
-                    broadcast({"event": "error", "file": path.name, "msg": str(e)})
-            else:
-                try:
-                    save_directly(path,
-                        SETTINGS["prominence"], SETTINGS["padding"], SETTINGS["rotation"])
-                except Exception as e:
-                    logger.error(f"Live {path.name}: {e}", exc_info=True)
-                    broadcast({"event": "error", "file": path.name, "msg": str(e)})
+            if _wait_stable(p):
+                process_scan(p)
         finally:
-            self._processing.discard(path)
+            with self._lock:
+                self._busy.discard(p)
+
+
+def process_existing() -> None:
+    """Beim Start: Scans, die schon im Eingang liegen und noch keine Vorschau haben, verarbeiten."""
+    time.sleep(2.0)
+    with _pending_lock:
+        known = {i["src_path"] for i in _pdisk_list_all()}
+    for f in sorted(INPUT_DIR.iterdir()):
+        if f.is_file() and f.suffix.lower() in SUPPORTED and str(f) not in known:
+            if _wait_stable(f, timeout=30):
+                process_scan(f)
+
 
 _observer = Observer()
-_observer.schedule(SmartHandler(), str(INPUT_DIR), recursive=False)
+_observer.schedule(ScanHandler(), str(INPUT_DIR), recursive=False)
 _observer.start()
+threading.Thread(target=process_existing, daemon=True).start()
 
 # ── HTML ──────────────────────────────────────────────────────────────────────
 HTML = r"""<!DOCTYPE html>
@@ -204,40 +363,55 @@ header h1{font-size:1rem;font-weight:600;flex:1}
 .pill{font-size:11px;padding:3px 10px;border-radius:99px;font-weight:500}
 .pill.live{background:#e8f5e9;color:#2e7d32}
 .pill.dry{background:#fff3e0;color:#e65100}
-main{max-width:1060px;margin:1.5rem auto;padding:0 1.25rem;display:flex;flex-direction:column;gap:1.25rem}
+main{max-width:1180px;margin:1.5rem auto;padding:0 1.25rem;display:flex;flex-direction:column;gap:1.25rem}
 .card{background:#fff;border-radius:12px;border:1px solid #e0e0e0;overflow:hidden}
 .card-head{padding:.85rem 1.25rem;border-bottom:1px solid #eee;display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap}
 .card-head h2{font-size:13px;font-weight:600;color:#444}
 .card-body{padding:1.25rem}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:.4rem 2rem}
 .srow{display:flex;align-items:center;gap:.75rem;margin-bottom:.9rem}
-.srow:last-child{margin-bottom:0}
-.srow label{font-size:12px;color:#666;width:130px;flex-shrink:0}
+.srow label{font-size:12px;color:#666;width:140px;flex-shrink:0}
 .srow input[type=range]{flex:1;accent-color:#1a1a1a;cursor:pointer}
-.srow input[type=number]{width:64px;padding:5px 8px;border:1px solid #ddd;border-radius:6px;font-size:13px;text-align:center}
-.srow select{flex:1;max-width:220px;padding:6px 10px;border:1px solid #ddd;border-radius:6px;font-size:13px;background:#fff}
+.srow input[type=number]{width:70px;padding:5px 8px;border:1px solid #ddd;border-radius:6px;font-size:13px;text-align:center}
+.srow select{flex:1;max-width:260px;padding:6px 10px;border:1px solid #ddd;border-radius:6px;font-size:13px;background:#fff}
+.hint{font-size:11px;color:#999;margin-top:-.5rem;margin-bottom:.9rem;padding-left:152px}
 .tog{display:flex;align-items:center;gap:10px}
 .toggle{position:relative;width:44px;height:24px;flex-shrink:0}
 .toggle input{opacity:0;width:0;height:0}
 .sl{position:absolute;inset:0;background:#ccc;border-radius:24px;cursor:pointer;transition:background .2s}
 .sl::before{content:'';position:absolute;width:18px;height:18px;left:3px;top:3px;background:#fff;border-radius:50%;transition:transform .2s}
-.toggle input:checked+.sl{background:#f57c00}
+.toggle input:checked+.sl{background:#2e7d32}
 .toggle input:checked+.sl::before{transform:translateX(20px)}
+.toggle.warm input:checked+.sl{background:#f57c00}
 .btn{padding:7px 16px;border:1px solid #ccc;border-radius:7px;background:#fff;font-size:13px;cursor:pointer;white-space:nowrap;transition:all .15s}
 .btn:hover{background:#f5f5f5}
 .btn.save{background:#1a1a1a;color:#fff;border-color:#1a1a1a}.btn.save:hover{background:#333}
 .btn.recut{background:#1565c0;color:#fff;border-color:#1565c0}.btn.recut:hover{background:#1976d2}
 .btn.go{background:#2e7d32;color:#fff;border-color:#2e7d32;font-weight:600}.btn.go:hover{background:#388e3c}
+.btn.sm{padding:4px 10px;font-size:12px}
 .btn:disabled{opacity:.4;cursor:default}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:.75rem}
 .stat{background:#fff;border-radius:10px;border:1px solid #e0e0e0;padding:.85rem 1rem}
 .stat .lbl{font-size:11px;color:#999;text-transform:uppercase;letter-spacing:.04em;margin-bottom:3px}
 .stat .val{font-size:1.5rem;font-weight:600}
-.pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+#drop{border:2px dashed #ccc;border-radius:10px;padding:1.2rem;text-align:center;color:#888;font-size:13px;cursor:pointer;transition:all .15s}
+#drop.over{border-color:#1565c0;background:#e3f2fd;color:#1565c0}
+.scan{border:1px solid #e6e6e6;border-radius:10px;margin-bottom:1rem;overflow:hidden}
+.scan-head{display:flex;align-items:center;gap:.75rem;padding:.6rem .9rem;background:#fafafa;border-bottom:1px solid #eee;font-size:12px;color:#666;flex-wrap:wrap}
+.scan-head strong{color:#1a1a1a;font-size:13px}
+.scan-head .grow{flex:1}
+.scan-body{display:grid;grid-template-columns:260px 1fr;gap:.9rem;padding:.9rem}
+.scan-ov img{width:100%;border-radius:6px;border:1px solid #ddd;cursor:zoom-in;background:#eee}
+.scan-ov .cap{font-size:11px;color:#999;margin-top:4px;text-align:center}
+.pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px;align-content:start}
 .pc{background:#fff;border-radius:10px;border:2px solid #4caf50;overflow:hidden;transition:all .15s}
 .pc.rej{border-color:#e53935;opacity:.4}
-.pc img{width:100%;display:block;max-height:190px;object-fit:contain;background:#f5f5f5;cursor:zoom-in}
+.pc.unsure{border-color:#fb8c00}
+.pc img{width:100%;display:block;max-height:170px;object-fit:contain;background:#f5f5f5;cursor:zoom-in}
 .pc-foot{padding:7px 10px;display:flex;justify-content:space-between;align-items:center;gap:4px}
-.pc-name{font-size:11px;color:#888;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.pc-name{font-size:11px;color:#888;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;line-height:1.4}
+.pc-name b{color:#333;font-weight:600}
+.badge{display:inline-block;font-size:10px;padding:1px 6px;border-radius:99px;background:#fff3e0;color:#e65100;margin-left:4px}
 .ico{border:1px solid #ddd;background:#fff;border-radius:5px;padding:2px 9px;font-size:12px;cursor:pointer;line-height:1.5}
 .ico:hover{background:#f5f5f5}
 .ico.g{border-color:#4caf50;color:#2e7d32}.ico.g:hover{background:#f1f8e9}
@@ -248,6 +422,9 @@ main{max-width:1060px;margin:1.5rem auto;padding:0 1.25rem;display:flex;flex-dir
 .lr.done{border-color:#4caf50}.lr.error{border-color:#f44336;background:#fef2f2}
 .lr.warning{border-color:#ff9800}.lr.start{border-color:#2196f3}.lr.preview{border-color:#9c27b0}
 .lt{color:#bbb;flex-shrink:0}.lf{font-weight:500}.lm{color:#666}
+#lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:998;align-items:center;justify-content:center;cursor:zoom-out}
+#lb.on{display:flex}
+#lb img{max-width:96vw;max-height:94vh;object-fit:contain}
 /* Crop editor */
 #ce{display:none;position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:999;flex-direction:column;align-items:center;justify-content:center;gap:12px}
 #ce.on{display:flex}
@@ -263,14 +440,14 @@ main{max-width:1060px;margin:1.5rem auto;padding:0 1.25rem;display:flex;flex-dir
 #ce-apply{background:#2e7d32;color:#fff}
 #ce-reset{background:#555;color:#fff}
 #ce-cancel{background:#333;color:#fff}
-@media(max-width:600px){.stats{grid-template-columns:1fr 1fr}}
+@media(max-width:760px){.stats{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}.scan-body{grid-template-columns:1fr}.hint{padding-left:0}}
 </style>
 </head>
 <body>
 <header>
   <span class="dot"></span>
   <h1>Foto Splitter</h1>
-  <span class="pill live" id="mode-pill">Live</span>
+  <span class="pill dry" id="mode-pill">Vorschau</span>
 </header>
 <main>
 
@@ -283,35 +460,68 @@ main{max-width:1060px;margin:1.5rem auto;padding:0 1.25rem;display:flex;flex-dir
     </div>
   </div>
   <div class="card-body">
-    <div class="srow">
-      <label>Empfindlichkeit</label>
-      <input type="range" id="r-prom" min="5" max="100" value="20" oninput="sync('prom',this.value)">
-      <input type="number" id="n-prom" min="5" max="100" value="20" oninput="sync('prom',this.value)">
-    </div>
-    <div class="srow">
-      <label>Rand (px)</label>
-      <input type="range" id="r-pad" min="0" max="100" value="0" oninput="sync('pad',this.value)">
-      <input type="number" id="n-pad" min="0" max="100" value="0" oninput="sync('pad',this.value)">
-    </div>
-    <div class="srow">
-      <label>Rotation</label>
-      <select id="s-rot">
-        <option value="0">Keine</option>
-        <option value="90">90° Uhrzeigersinn</option>
-        <option value="-90">90° Gegen-UZS</option>
-        <option value="180">180°</option>
-      </select>
-    </div>
-    <div class="srow">
-      <label>Modus</label>
-      <div class="tog">
-        <label class="toggle">
-          <input type="checkbox" id="s-dry" onchange="onDryChange(this.checked)">
-          <span class="sl"></span>
-        </label>
-        <span id="dry-lbl" style="font-size:13px;font-weight:500">Live-Modus</span>
+    <div class="grid2">
+      <div>
+        <div class="srow">
+          <label>Hintergrund</label>
+          <select id="s-bg">
+            <option value="auto">Automatisch erkennen</option>
+            <option value="white">Weiß (Deckel zu)</option>
+            <option value="black">Schwarz (Deckel offen / schwarze Unterlage)</option>
+          </select>
+        </div>
+        <div class="srow">
+          <label>Randkorrektur (px)</label>
+          <input type="range" id="r-pad" min="-30" max="30" value="-3" oninput="sync('pad',this.value)">
+          <input type="number" id="n-pad" min="-200" max="200" value="-3" oninput="sync('pad',this.value)">
+        </div>
+        <div class="hint">negativ = innen beschneiden (Schattensaum weg), positiv = etwas Hintergrund mitnehmen</div>
+        <div class="srow">
+          <label>Empfindlichkeit</label>
+          <input type="range" id="r-sens" min="0" max="100" value="50" oninput="sync('sens',this.value)">
+          <input type="number" id="n-sens" min="0" max="100" value="50" oninput="sync('sens',this.value)">
+        </div>
+        <div class="hint">höher = auch sehr helle Fotos auf weißem Hintergrund trennen; niedriger bei Fleckenalarm</div>
+      </div>
+      <div>
+        <div class="srow">
+          <label>Mindestgröße (%)</label>
+          <input type="number" id="n-minarea" min="0.05" max="50" step="0.05" value="0.5" style="width:84px">
+          <span style="font-size:11px;color:#999">der Scanfläche, kleinere Flecken werden ignoriert</span>
+        </div>
+        <div class="srow">
+          <label>Rotation</label>
+          <select id="s-rot">
+            <option value="0">Keine</option>
+            <option value="90">90° im Uhrzeigersinn</option>
+            <option value="-90">90° gegen den Uhrzeigersinn</option>
+            <option value="180">180°</option>
+          </select>
+        </div>
+        <div class="srow">
+          <label>Begradigen</label>
+          <div class="tog">
+            <label class="toggle"><input type="checkbox" id="s-deskew" checked><span class="sl"></span></label>
+            <span style="font-size:13px">schiefe Fotos gerade ziehen</span>
+          </div>
+        </div>
+        <div class="srow">
+          <label>Modus</label>
+          <div class="tog">
+            <label class="toggle warm"><input type="checkbox" id="s-dry" onchange="onDryChange(this.checked)"><span class="sl"></span></label>
+            <span id="dry-lbl" style="font-size:13px;font-weight:500">Vorschau</span>
+          </div>
+        </div>
+        <div class="hint" style="padding-left:0">Vorschau: Ergebnis hier prüfen, dann GO. Live: sofort speichern.</div>
       </div>
     </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-body" style="padding:.9rem 1.25rem">
+    <div id="drop" onclick="document.getElementById('file').click()">Scans hierher ziehen oder klicken zum Hochladen (JPG, PNG, TIFF)</div>
+    <input type="file" id="file" multiple accept="image/*" style="display:none" onchange="upload(this.files)">
   </div>
 </div>
 
@@ -324,18 +534,16 @@ main{max-width:1060px;margin:1.5rem auto;padding:0 1.25rem;display:flex;flex-dir
 
 <div class="card" id="preview-card" style="display:none">
   <div class="card-head">
-    <h2>Vorschau — Dry-Run</h2>
+    <h2>Vorschau</h2>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <span id="sel-count" style="font-size:12px;color:#888"></span>
       <button class="btn" onclick="selAll(true)">Alle ✓</button>
       <button class="btn" onclick="selAll(false)">Alle ✕</button>
-      <button class="btn recut" id="btn-recut" onclick="recut()">↺ Neu schneiden</button>
+      <button class="btn recut" id="btn-recut" onclick="recut()">↺ Alle neu schneiden</button>
       <button class="btn go" id="btn-go" onclick="commitSelected()">GO — Speichern</button>
     </div>
   </div>
-  <div class="card-body">
-    <div class="pgrid" id="pgrid"></div>
-  </div>
+  <div class="card-body" id="scans"></div>
 </div>
 
 <div class="card">
@@ -347,6 +555,8 @@ main{max-width:1060px;margin:1.5rem auto;padding:0 1.25rem;display:flex;flex-dir
 </div>
 
 </main>
+
+<div id="lb" onclick="this.classList.remove('on')"><img id="lb-img" src=""></div>
 
 <!-- Crop editor -->
 <div id="ce">
@@ -368,151 +578,188 @@ main{max-width:1060px;margin:1.5rem auto;padding:0 1.25rem;display:flex;flex-dir
 <script>
 let items = {};
 let cntDone=0, cntPhotos=0, cntErr=0;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-function sync(id, val) {
-  document.getElementById('r-'+id).value = val;
-  document.getElementById('n-'+id).value = val;
-}
+function sync(id, val) { $('r-'+id).value = val; $('n-'+id).value = val; }
 function onDryChange(on) {
-  document.getElementById('dry-lbl').textContent = on ? 'Dry-Run' : 'Live-Modus';
-  document.getElementById('mode-pill').textContent = on ? 'Dry-Run' : 'Live';
-  document.getElementById('mode-pill').className = 'pill ' + (on ? 'dry' : 'live');
+  $('dry-lbl').textContent = on ? 'Vorschau' : 'Live';
+  $('mode-pill').textContent = on ? 'Vorschau' : 'Live';
+  $('mode-pill').className = 'pill ' + (on ? 'dry' : 'live');
 }
 function currentParams() {
   return {
-    prominence: +document.getElementById('n-prom').value,
-    padding:    +document.getElementById('n-pad').value,
-    rotation:   +document.getElementById('s-rot').value,
-    dryrun:      document.getElementById('s-dry').checked,
+    background: $('s-bg').value,
+    padding: +$('n-pad').value,
+    sensitivity: +$('n-sens').value,
+    min_area_pct: +$('n-minarea').value,
+    rotation: +$('s-rot').value,
+    deskew: $('s-deskew').checked,
+    dryrun: $('s-dry').checked,
   };
 }
+function applySettings(d) {
+  $('s-bg').value = d.background; sync('pad', d.padding); sync('sens', d.sensitivity);
+  $('n-minarea').value = d.min_area_pct; $('s-rot').value = d.rotation;
+  $('s-deskew').checked = !!d.deskew; $('s-dry').checked = !!d.dryrun; onDryChange(!!d.dryrun);
+}
+fetch('/api/settings').then(r=>r.json()).then(applySettings);
 
-// Init
-fetch('/api/settings').then(r=>r.json()).then(d=>{
-  sync('prom', d.prominence); sync('pad', d.padding);
-  document.getElementById('s-rot').value = d.rotation;
-  document.getElementById('s-dry').checked = d.dryrun;
-  onDryChange(d.dryrun);
-});
+function saveSettings() {
+  fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(currentParams())})
+    .then(r=>r.json()).then(()=>{ const m=$('save-msg'); m.textContent='✓ Gespeichert'; setTimeout(()=>m.textContent='',2500); });
+}
+function updatePending() { fetch('/api/pending').then(r=>r.json()).then(d=>{ $('st-pending').textContent=d.count; }); }
+updatePending(); setInterval(updatePending, 4000);
+
+// Upload
+const drop = $('drop');
+['dragenter','dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave','drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => upload(e.dataTransfer.files));
+function upload(files) {
+  if (!files || !files.length) return;
+  const fd = new FormData();
+  [...files].forEach(f => fd.append('files', f));
+  drop.textContent = 'Lade hoch…';
+  fetch('/api/upload', {method:'POST', body: fd}).then(r=>r.json()).then(d=>{
+    drop.textContent = 'Scans hierher ziehen oder klicken zum Hochladen (JPG, PNG, TIFF)';
+    log('start','Upload', d.saved.length + ' Datei(en): ' + d.saved.join(', '));
+    $('file').value = '';
+  }).catch(e=>{ drop.textContent='Upload fehlgeschlagen'; log('error','Upload',String(e)); });
+}
 
 function loadPendingItems() {
   fetch('/api/pending-items').then(r=>r.json()).then(data=>{
-    if (!data.length) return;
+    const seen = new Set();
     data.forEach(item => {
+      seen.add(item.key);
       if (!items[item.key]) items[item.key] = {...item, selected: true};
-      else { items[item.key].b64 = item.b64; items[item.key].size = item.size; }
+      else Object.assign(items[item.key], item);
     });
+    Object.keys(items).forEach(k => { if (!seen.has(k)) delete items[k]; });
     renderPreview();
-    document.getElementById('preview-card').style.display = '';
   });
 }
 loadPendingItems();
 
-function saveSettings() {
-  fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(currentParams())})
-    .then(r=>r.json()).then(()=>{
-      const m=document.getElementById('save-msg');
-      m.textContent='✓ Gespeichert'; setTimeout(()=>m.textContent='',2500);
-    });
-}
-function updatePending() {
-  fetch('/api/pending').then(r=>r.json()).then(d=>{
-    document.getElementById('st-pending').textContent=d.count;
-  });
-}
-updatePending(); setInterval(updatePending, 4000);
-
 const es = new EventSource('/events');
 es.onmessage = e => {
   const d = JSON.parse(e.data);
-  if (d.event==='preview') {
-    log('preview',d.file,d.count+' Fotos erkannt');
-    loadPendingItems();
-  } else if (d.event==='done') {
+  if (d.event==='preview') { log('preview',d.file,d.count+' Foto(s) erkannt'); loadPendingItems(); }
+  else if (d.event==='done') {
     cntDone++; cntPhotos+=d.saved.length;
-    document.getElementById('st-done').textContent=cntDone;
-    document.getElementById('st-photos').textContent=cntPhotos;
+    $('st-done').textContent=cntDone; $('st-photos').textContent=cntPhotos;
     log('done',d.file,'→ '+d.saved.join(', '));
-  } else if (d.event==='error') {
-    cntErr++; document.getElementById('st-err').textContent=cntErr;
-    log('error',d.file,d.msg);
-  } else if (d.event==='start') {
-    log('start',d.file,'wird verarbeitet…');
-  } else if (d.event==='warning') {
-    log('warning',d.file,d.msg);
-  }
+  } else if (d.event==='error') { cntErr++; $('st-err').textContent=cntErr; log('error',d.file,d.msg); }
+  else if (d.event==='start') { log('start',d.file,'wird verarbeitet…'); }
+  else if (d.event==='warning') { log('warning',d.file,d.msg); }
 };
 
 function log(cls,file,msg){
-  const el=document.getElementById('log');
+  const el=$('log');
   const t=new Date().toLocaleTimeString('de-DE');
   el.insertAdjacentHTML('beforeend',
-    `<div class="lr ${cls}"><span class="lt">${t}</span><span class="lf">${file}</span><span class="lm">${msg}</span></div>`);
+    `<div class="lr ${cls}"><span class="lt">${t}</span><span class="lf">${esc(file)}</span><span class="lm">${esc(msg)}</span></div>`);
   el.scrollTop=el.scrollHeight;
 }
 
 function renderPreview(){
-  const grid=document.getElementById('pgrid');
+  const wrap=$('scans');
   const all=Object.values(items);
-  if(!all.length){document.getElementById('preview-card').style.display='none';return;}
-  grid.innerHTML='';
-  all.forEach(item=>{
-    const div=document.createElement('div');
-    div.className='pc'+(item.selected?'':' rej');
-    div.innerHTML=`
-      <img src="${item.b64}" onclick="openCrop('${item.key}')" title="Klicken zum Zuschneiden">
-      <div class="pc-foot">
-        <span class="pc-name">${item.file}${item.suffix}.jpg<br>
-          <span style="color:#aaa">${item.size[0]}×${item.size[1]}px</span>
-        </span>
-        <div style="display:flex;gap:4px">
-          <button class="ico b" onclick="openCrop('${item.key}')" title="Zuschneiden">✂</button>
-          <button class="ico g" onclick="toggle('${item.key}')">${item.selected?'✓':'+'}</button>
-          <button class="ico r" onclick="removeItem('${item.key}')">✕</button>
-        </div>
-      </div>`;
-    grid.appendChild(div);
+  if(!all.length){ $('preview-card').style.display='none'; wrap.innerHTML=''; return; }
+  const groups={};
+  all.forEach(i=>{ (groups[i.src_path] ||= []).push(i); });
+  wrap.innerHTML='';
+  Object.entries(groups).forEach(([src,list])=>{
+    list.sort((a,b)=>(a.photo.index-b.photo.index)||a.key.localeCompare(b.key));
+    const f=list[0];
+    const sec=document.createElement('div'); sec.className='scan';
+    sec.innerHTML=`
+      <div class="scan-head"><strong>${esc(f.file)}</strong><span>${list.length} Foto(s) · Scan ${f.scan_size[0]}×${f.scan_size[1]} px</span>
+        <div class="grow"></div>
+        <button class="btn sm" data-act="recut">↺ Neu schneiden</button>
+        <button class="btn sm" data-act="discard">Scan verwerfen</button></div>
+      <div class="scan-body">
+        <div class="scan-ov"><img src="/api/scan/${encodeURIComponent(f.key)}?t=${f.stamp}" title="Erkannte Rahmen (grün = sicher, orange = unsicher)"><div class="cap">erkannte Rahmen</div></div>
+        <div class="pgrid"></div></div>`;
+    sec.querySelector('[data-act=recut]').onclick=()=>recut([src]);
+    sec.querySelector('[data-act=discard]').onclick=()=>discard(src);
+    sec.querySelector('.scan-ov img').onclick=e=>{ $('lb-img').src=e.target.src; $('lb').classList.add('on'); };
+    const grid=sec.querySelector('.pgrid');
+    list.forEach(item=>{
+      const unsure=item.photo.confidence<0.6;
+      const div=document.createElement('div');
+      div.className='pc'+(item.selected?'':' rej')+(unsure&&item.selected?' unsure':'');
+      const notes=(item.photo.notes||[]).join('; ');
+      div.innerHTML=`
+        <img src="${item.b64}" title="Klicken zum Zuschneiden">
+        <div class="pc-foot">
+          <span class="pc-name"><b>${esc(item.file+(item.out_suffix||item.suffix))}.jpg</b>${unsure?'<span class="badge" title="'+esc(notes)+'">unsicher</span>':''}<br>
+            <span style="color:#aaa">${item.size[0]}×${item.size[1]} px · ${(item.photo.angle>=0?'+':'')+item.photo.angle.toFixed(1)}°${item.manual_crop?' · manuell':''}</span>
+          </span>
+          <div style="display:flex;gap:4px">
+            <button class="ico b" title="Zuschneiden">✂</button>
+            <button class="ico" title="Kopie anlegen (z. B. wenn zwei Fotos als eins erkannt wurden)">⧉</button>
+            <button class="ico g" title="Auswählen">${item.selected?'✓':'+'}</button>
+            <button class="ico r" title="Entfernen">✕</button>
+          </div>
+        </div>`;
+      div.querySelector('img').onclick=()=>openCrop(item.key);
+      const b=div.querySelectorAll('button');
+      b[0].onclick=()=>openCrop(item.key); b[1].onclick=()=>duplicate(item.key); b[2].onclick=()=>toggle(item.key); b[3].onclick=()=>removeItem(item.key);
+      grid.appendChild(div);
+    });
+    wrap.appendChild(sec);
   });
   const sel=all.filter(i=>i.selected).length;
-  document.getElementById('sel-count').textContent=sel+' von '+all.length+' ausgewählt';
-  document.getElementById('preview-card').style.display='';
+  $('sel-count').textContent=sel+' von '+all.length+' ausgewählt';
+  $('preview-card').style.display='';
 }
 
+function duplicate(key){
+  fetch('/api/duplicate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key})})
+    .then(r=>r.json()).then(d=>{ if(d.error){log('error','Kopie',d.error);return;} items[d.key]={...d,selected:true}; renderPreview(); openCrop(d.key); });
+}
 function toggle(key){items[key].selected=!items[key].selected;renderPreview();}
 function removeItem(key){delete items[key];renderPreview();}
 function selAll(v){Object.values(items).forEach(i=>i.selected=v);renderPreview();}
 
-function recut(){
-  const srcPaths=[...new Set(Object.values(items).map(i=>i.src_path))];
+function recut(srcPaths){
+  if(!srcPaths) srcPaths=[...new Set(Object.values(items).map(i=>i.src_path))];
   if(!srcPaths.length)return;
-  const btn=document.getElementById('btn-recut');
+  const btn=$('btn-recut');
   btn.disabled=true;btn.textContent='Läuft…';
-  const p=currentParams();
+  const p=currentParams(); delete p.dryrun;
   fetch('/api/recut',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({src_paths:srcPaths,prominence:p.prominence,padding:p.padding,rotation:p.rotation})
+    body:JSON.stringify({src_paths:srcPaths,params:p})
   }).then(r=>r.json()).then(data=>{
-    btn.disabled=false;btn.textContent='↺ Neu schneiden';
+    btn.disabled=false;btn.textContent='↺ Alle neu schneiden';
     const prev={};Object.values(items).forEach(i=>prev[i.key]=i.selected);
     Object.keys(items).forEach(k=>{if(srcPaths.includes(items[k].src_path))delete items[k];});
     data.forEach(item=>{items[item.key]={...item,selected:prev[item.key]!==false};});
     renderPreview();
-    log('preview','System',data.length+' Fotos neu geschnitten');
-  }).catch(e=>{btn.disabled=false;btn.textContent='↺ Neu schneiden';log('error','Recut',String(e));});
+    log('preview','Neu geschnitten',data.length+' Foto(s)');
+  }).catch(e=>{btn.disabled=false;btn.textContent='↺ Alle neu schneiden';log('error','Recut',String(e));});
+}
+
+function discard(src){
+  if(!confirm('Diesen Scan ohne Speichern nach done verschieben?'))return;
+  fetch('/api/discard',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({src_paths:[src]})})
+    .then(r=>r.json()).then(()=>{ Object.keys(items).forEach(k=>{if(items[k].src_path===src)delete items[k];}); renderPreview(); log('warning','Verworfen',src.split(/[\\/]/).pop()); });
 }
 
 function commitSelected(){
   const sel=Object.values(items).filter(i=>i.selected);
   if(!sel.length){alert('Keine Fotos ausgewählt.');return;}
-  const btn=document.getElementById('btn-go');
+  const btn=$('btn-go');
   btn.disabled=true;btn.textContent='Speichert…';
   fetch('/api/commit',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify(sel.map(i=>({key:i.key,file:i.file,suffix:i.suffix,src_path:i.src_path})))
+    body:JSON.stringify(sel.map(i=>({key:i.key,src_path:i.src_path})))
   }).then(r=>r.json()).then(r=>{
-    cntPhotos+=r.saved.length;
-    document.getElementById('st-photos').textContent=cntPhotos;
-    log('done','Dry-Run','Gespeichert: '+r.saved.join(', '));
-    sel.forEach(i=>delete items[i.key]);
-    renderPreview();
+    cntPhotos+=r.saved.length; $('st-photos').textContent=cntPhotos;
+    log('done','Gespeichert',r.saved.join(', '));
+    loadPendingItems();
     btn.disabled=false;btn.textContent='GO — Speichern';
   }).catch(e=>{btn.disabled=false;btn.textContent='GO — Speichern';log('error','Commit',String(e));});
 }
@@ -522,58 +769,41 @@ let _ceKey=null, _ceSel={x:0,y:0,w:0,h:0}, _ceDrag=null;
 
 function openCrop(key){
   _ceKey=key;
-  const img=document.getElementById('ce-img');
-  document.getElementById('ce-info').textContent='Originalbild wird geladen…';
+  const img=$('ce-img');
+  $('ce-info').textContent='Originalbild wird geladen…';
   img.onload=()=>{
     const iw=img.naturalWidth,ih=img.naturalHeight;
-    _ceSel={x:0,y:0,w:iw,h:ih};
+    const mc=items[key].manual_crop;
+    _ceSel= mc ? {x:mc.x,y:mc.y,w:mc.w,h:mc.h} : {x:0,y:0,w:iw,h:ih};
+    $('ce').classList.add('on');
     updateSel();
-    document.getElementById('ce').classList.add('on');
-    document.getElementById('ce-info').textContent=
-      `${iw}×${ih}px — Ziehen zum Zuschneiden, Ecken zum Anpassen`;
   };
   img.onerror=()=>{img.src=items[key].b64;};
-  img.src='/api/original/'+encodeURIComponent(key);
+  img.src='/api/original/'+encodeURIComponent(key)+'?t='+Date.now();
 }
-
-function cropReset(){
-  const img=document.getElementById('ce-img');
-  _ceSel={x:0,y:0,w:img.naturalWidth,h:img.naturalHeight};
-  updateSel();
-}
-
+function cropReset(){ const img=$('ce-img'); _ceSel={x:0,y:0,w:img.naturalWidth,h:img.naturalHeight}; updateSel(); }
 function updateSel(){
-  const img=document.getElementById('ce-img');
+  const img=$('ce-img');
   const ir=img.getBoundingClientRect();
-  const wr=document.getElementById('ce-wrap').getBoundingClientRect();
+  const wr=$('ce-wrap').getBoundingClientRect();
   const sx=ir.width/img.naturalWidth, sy=ir.height/img.naturalHeight;
-  const sel=document.getElementById('ce-sel');
+  const sel=$('ce-sel');
   sel.style.display='block';
   sel.style.left=(_ceSel.x*sx+(ir.left-wr.left))+'px';
   sel.style.top=(_ceSel.y*sy+(ir.top-wr.top))+'px';
   sel.style.width=(_ceSel.w*sx)+'px';
   sel.style.height=(_ceSel.h*sy)+'px';
-  document.getElementById('ce-info').textContent=
-    `Auswahl: ${Math.round(_ceSel.w)}×${Math.round(_ceSel.h)}px`;
+  $('ce-info').textContent=`${img.naturalWidth}×${img.naturalHeight} px — Auswahl ${Math.round(_ceSel.w)}×${Math.round(_ceSel.h)} px (Ziehen = neuer Rahmen, Ecken = anpassen)`;
 }
-
 function clamp(v,lo,hi){return Math.max(lo,Math.min(hi,v));}
+function getScales(){ const img=$('ce-img'); const ir=img.getBoundingClientRect(); return {sx:img.naturalWidth/ir.width, sy:img.naturalHeight/ir.height, ir}; }
 
-function getScales(){
-  const img=document.getElementById('ce-img');
-  const ir=img.getBoundingClientRect();
-  return {sx:img.naturalWidth/ir.width, sy:img.naturalHeight/ir.height, ir};
-}
-
-const ceWrap=document.getElementById('ce-wrap');
+const ceWrap=$('ce-wrap');
 ceWrap.addEventListener('mousedown',e=>{
   e.preventDefault();
-  const img=document.getElementById('ce-img');
+  const img=$('ce-img');
   const {sx,sy,ir}=getScales();
-  const wr=ceWrap.getBoundingClientRect();
-  // Check handles first
-  const handles=document.querySelectorAll('.ce-h');
-  for(const h of handles){
+  for(const h of document.querySelectorAll('.ce-h')){
     const hr=h.getBoundingClientRect();
     if(Math.abs(e.clientX-(hr.left+hr.width/2))<10 && Math.abs(e.clientY-(hr.top+hr.height/2))<10){
       const type=[...h.classList].find(c=>['tl','tr','bl','br'].includes(c));
@@ -581,19 +811,17 @@ ceWrap.addEventListener('mousedown',e=>{
       return;
     }
   }
-  // New selection
   const ix=(e.clientX-ir.left)*sx, iy=(e.clientY-ir.top)*sy;
   if(ix<0||iy<0||ix>img.naturalWidth||iy>img.naturalHeight)return;
   _ceSel={x:ix,y:iy,w:0,h:0};
   _ceDrag={type:'new',sx,sy,origSel:{x:ix,y:iy,w:0,h:0},sx0:e.clientX,sy0:e.clientY};
   updateSel();
 });
-
 document.addEventListener('mousemove',e=>{
   if(!_ceDrag)return;
   const {type,sx,sy,origSel,sx0,sy0}=_ceDrag;
   const dx=(e.clientX-sx0)*sx, dy=(e.clientY-sy0)*sy;
-  const img=document.getElementById('ce-img');
+  const img=$('ce-img');
   const NW=img.naturalWidth,NH=img.naturalHeight;
   const o=origSel;
   if(type==='new'){
@@ -606,51 +834,65 @@ document.addEventListener('mousemove',e=>{
   updateSel();
 });
 document.addEventListener('mouseup',()=>_ceDrag=null);
-
-// Touch
 ceWrap.addEventListener('touchstart',e=>{const t=e.touches[0];ceWrap.dispatchEvent(new MouseEvent('mousedown',{clientX:t.clientX,clientY:t.clientY,bubbles:true}));},{passive:false});
-document.addEventListener('touchmove',e=>{const t=e.touches[0];document.dispatchEvent(new MouseEvent('mousemove',{clientX:t.clientX,clientY:t.clientY}));e.preventDefault();},{passive:false});
+document.addEventListener('touchmove',e=>{if(!_ceDrag)return;const t=e.touches[0];document.dispatchEvent(new MouseEvent('mousemove',{clientX:t.clientX,clientY:t.clientY}));e.preventDefault();},{passive:false});
 document.addEventListener('touchend',()=>document.dispatchEvent(new MouseEvent('mouseup')));
 
 function cropApply(){
-  if(!_ceKey||_ceSel.w<5||_ceSel.h<5){document.getElementById('ce').classList.remove('on');return;}
-  document.getElementById('ce-apply').disabled=true;
-  document.getElementById('ce-apply').textContent='…';
+  if(!_ceKey||_ceSel.w<5||_ceSel.h<5){$('ce').classList.remove('on');return;}
+  const img=$('ce-img');
+  const full = _ceSel.x<1 && _ceSel.y<1 && _ceSel.w>=img.naturalWidth-1 && _ceSel.h>=img.naturalHeight-1;
+  $('ce-apply').disabled=true; $('ce-apply').textContent='…';
   fetch('/api/crop',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({key:_ceKey,x:Math.round(_ceSel.x),y:Math.round(_ceSel.y),
-                         w:Math.round(_ceSel.w),h:Math.round(_ceSel.h)})
+    body:JSON.stringify(full ? {key:_ceKey, reset:true} : {key:_ceKey,x:Math.round(_ceSel.x),y:Math.round(_ceSel.y),w:Math.round(_ceSel.w),h:Math.round(_ceSel.h)})
   }).then(r=>r.json()).then(d=>{
-    items[_ceKey].b64=d.b64; items[_ceKey].size=d.size;
+    Object.assign(items[_ceKey], d);
     renderPreview();
-    document.getElementById('ce').classList.remove('on');
-    document.getElementById('ce-apply').disabled=false;
-    document.getElementById('ce-apply').textContent='✓ Übernehmen';
-    log('preview',items[_ceKey].file+items[_ceKey].suffix,'Manuell zugeschnitten: '+d.size[0]+'×'+d.size[1]+'px');
+    $('ce').classList.remove('on');
+    $('ce-apply').disabled=false; $('ce-apply').textContent='✓ Übernehmen';
+    log('preview',items[_ceKey].file+items[_ceKey].suffix, full ? 'manueller Zuschnitt entfernt' : 'manuell zugeschnitten: '+d.size[0]+'×'+d.size[1]+' px');
   });
 }
 </script>
 </body>
 </html>"""
 
+
 # ── API ───────────────────────────────────────────────────────────────────────
 @app.route("/")
-def index(): return HTML
+def index():
+    return HTML
+
 
 @app.route("/api/settings", methods=["GET"])
-def get_settings(): return jsonify(SETTINGS)
+def get_settings():
+    return jsonify(SETTINGS)
+
 
 @app.route("/api/settings", methods=["POST"])
 def post_settings():
-    data = request.get_json()
-    for k in ("prominence","padding","rotation","dryrun"):
-        if k in data: SETTINGS[k] = data[k]
-    return jsonify({"msg":"OK"})
+    data = request.get_json(force=True) or {}
+    for k in DEFAULTS:
+        if k in data:
+            SETTINGS[k] = data[k]
+    SETTINGS.update(params_from(SETTINGS).to_dict())      # normalisieren (Typen, Wertebereiche)
+    SETTINGS["dryrun"] = bool(SETTINGS["dryrun"])
+    save_settings()
+    return jsonify({"msg": "OK", "settings": SETTINGS})
+
 
 @app.route("/api/pending")
 def api_pending():
-    files = [f for f in INPUT_DIR.iterdir()
-             if f.is_file() and f.suffix.lower() in SUPPORTED]
+    files = [f for f in INPUT_DIR.iterdir() if f.is_file() and f.suffix.lower() in SUPPORTED]
     return jsonify({"count": len(files)})
+
+
+def _item_payload(item: dict) -> dict | None:
+    crop = _crop_for_item(item)
+    if crop is None:
+        return None
+    return {**item, "size": list(crop.size), "b64": img_to_b64(crop)}
+
 
 @app.route("/api/pending-items")
 def api_pending_items():
@@ -659,136 +901,211 @@ def api_pending_items():
     result = []
     for item in items:
         try:
-            b64 = _make_b64(item)
-            if b64: result.append({**item, "b64": b64})
+            payload = _item_payload(item)
+            if payload:
+                result.append(payload)
         except Exception as e:
-            logger.error(f"b64 {item.get('key')}: {e}")
+            logger.error("Vorschau %s: %s", item.get("key"), e, exc_info=True)
     return jsonify(result)
+
+
+@app.route("/api/scan/<key>")
+def api_scan(key):
+    with _pending_lock:
+        item = _pdisk_load(key)
+    if not item:
+        return jsonify({"error": "not found"}), 404
+    src = Path(item["src_path"])
+    if not src.exists():
+        return jsonify({"error": "source not found"}), 404
+    res = analyse(src, params_from(item.get("params")))
+    return send_file(BytesIO(res["overlay"]), mimetype="image/jpeg", max_age=0)
+
+
+@app.route("/api/upload", methods=["POST"])
+def api_upload():
+    saved = []
+    for f in request.files.getlist("files"):
+        name = Path(f.filename or "scan.jpg").name
+        if Path(name).suffix.lower() not in SUPPORTED:
+            continue
+        dest = INPUT_DIR / name
+        i = 1
+        while dest.exists():
+            dest = INPUT_DIR / f"{Path(name).stem}_{i}{Path(name).suffix}"
+            i += 1
+        tmp = dest.with_name(dest.name + ".part")
+        f.save(tmp)
+        tmp.rename(dest)                      # Watcher reagiert auf das Umbenennen
+        saved.append(dest.name)
+    return jsonify({"saved": saved})
+
 
 @app.route("/api/recut", methods=["POST"])
 def api_recut():
-    data = request.get_json()
-    src_paths  = data.get("src_paths", [])
-    prominence = int(data.get("prominence", SETTINGS["prominence"]))
-    padding    = int(data.get("padding",    SETTINGS["padding"]))
-    rotation   = int(data.get("rotation",  SETTINGS["rotation"]))
+    data = request.get_json(force=True) or {}
+    params = params_from(data.get("params") or {})
     results = []
-    for sp in src_paths:
+    for sp in data.get("src_paths", []):
         src = Path(sp)
-        if not src.exists(): continue
+        if not src.exists():
+            continue
         try:
-            keys = do_split_and_store(src, prominence, padding, rotation)
-            for key in keys:
-                with _pending_lock: item = _pdisk_load(key)
+            for key in store_pending(src, params):
+                with _pending_lock:
+                    item = _pdisk_load(key)
                 if item:
-                    b64 = _make_b64(item)
-                    results.append({**item, "b64": b64})
+                    payload = _item_payload(item)
+                    if payload:
+                        results.append(payload)
         except Exception as e:
-            logger.error(f"Recut {sp}: {e}", exc_info=True)
+            logger.error("Recut %s: %s", sp, e, exc_info=True)
+            broadcast({"event": "error", "file": src.name, "msg": str(e)})
     return jsonify(results)
+
+
+@app.route("/api/discard", methods=["POST"])
+def api_discard():
+    data = request.get_json(force=True) or {}
+    moved = []
+    for sp in data.get("src_paths", []):
+        src = Path(sp)
+        if src.exists() and src.parent == INPUT_DIR:
+            with _pending_lock:
+                _pdisk_clear_for_src(str(src))
+            _move_done(src)
+            moved.append(src.name)
+    return jsonify({"moved": moved})
+
+
+@app.route("/api/duplicate", methods=["POST"])
+def api_duplicate():
+    """Legt eine Kopie eines Vorschau-Eintrags an, z. B. um aus einer verschmolzenen Fläche zwei Fotos zu schneiden."""
+    data = request.get_json(force=True) or {}
+    key = data.get("key", "")
+    with _pending_lock:
+        item = _pdisk_load(key)
+    if not item:
+        return jsonify({"error": "not found"}), 404
+    base = item["suffix"]
+    for letter in "bcdefgh":
+        new_suffix = f"{base}{letter}"
+        new_key = item["file"] + new_suffix
+        if _pdisk_load(new_key) is None:
+            break
+    else:
+        return jsonify({"error": "zu viele Kopien"}), 400
+    copy = {**item, "key": new_key, "out_suffix": new_suffix, "manual_crop": None, "stamp": int(time.time())}
+    with _pending_lock:
+        _pdisk_save(new_key, copy)
+    payload = _item_payload(copy)
+    return jsonify(payload or {"error": "source not found"}), (200 if payload else 404)
+
 
 @app.route("/api/original/<key>")
 def api_original(key):
-    with _pending_lock: item = _pdisk_load(key)
-    if not item: return jsonify({"error":"not found"}), 404
-    src = Path(item["src_path"])
-    if not src.exists(): return jsonify({"error":"source not found"}), 404
+    with _pending_lock:
+        item = _pdisk_load(key)
+    if not item:
+        return jsonify({"error": "not found"}), 404
     try:
-        photos = split_image(src, item["prominence"], item["padding"], item["rotation"])
-        suffix_map = {s: img for img, s in photos}
-        img = suffix_map.get(item["suffix"])
-        if not img: return jsonify({"error":"suffix not found"}), 404
+        img = _crop_for_item(item, with_manual=False)
+        if img is None:
+            return jsonify({"error": "not found"}), 404
         buf = BytesIO()
-        img.save(buf, "JPEG", quality=97)
+        img.save(buf, "JPEG", quality=92)
         buf.seek(0)
-        return send_file(buf, mimetype="image/jpeg",
-                         download_name=f"{key}.jpg")
+        return send_file(buf, mimetype="image/jpeg", download_name=f"{key}.jpg", max_age=0)
     except Exception as e:
-        logger.error(f"Original {key}: {e}", exc_info=True)
+        logger.error("Original %s: %s", key, e, exc_info=True)
         return jsonify({"error": str(e)}), 500
+
 
 @app.route("/api/crop", methods=["POST"])
 def api_crop():
-    data = request.get_json()
-    key = data["key"]
-    x,y,w,h = int(data["x"]),int(data["y"]),int(data["w"]),int(data["h"])
-    with _pending_lock: item = _pdisk_load(key)
-    if not item: return jsonify({"error":"not found"}), 404
-    src = Path(item["src_path"])
-    if not src.exists(): return jsonify({"error":"source not found"}), 404
+    data = request.get_json(force=True) or {}
+    key = data.get("key", "")
+    with _pending_lock:
+        item = _pdisk_load(key)
+    if not item:
+        return jsonify({"error": "not found"}), 404
     try:
-        photos = split_image(src, item["prominence"], item["padding"], item["rotation"])
-        suffix_map = {s: img for img, s in photos}
-        base = suffix_map.get(item["suffix"])
-        if not base: return jsonify({"error":"suffix not found"}), 404
-        iw,ih = base.size
-        x=max(0,min(x,iw-1)); y=max(0,min(y,ih-1))
-        w=max(1,min(w,iw-x)); h=max(1,min(h,ih-y))
-        cropped = base.crop((x,y,x+w,y+h))
-        b64 = img_to_b64(cropped, max_w=800)
-        item["size"] = list(cropped.size)
-        item["manual_crop"] = {"x":x,"y":y,"w":w,"h":h}
-        with _pending_lock: _pdisk_save(key, item)
-        return jsonify({"b64":b64,"size":list(cropped.size)})
+        if data.get("reset"):
+            item["manual_crop"] = None
+        else:
+            item["manual_crop"] = {k: int(data[k]) for k in ("x", "y", "w", "h")}
+        crop = _crop_for_item(item)
+        if crop is None:
+            return jsonify({"error": "source not found"}), 404
+        item["size"] = list(crop.size)
+        with _pending_lock:
+            _pdisk_save(key, item)
+        return jsonify({"b64": img_to_b64(crop), "size": item["size"], "manual_crop": item["manual_crop"]})
     except Exception as e:
-        logger.error(f"Crop {key}: {e}", exc_info=True)
-        return jsonify({"error":str(e)}), 500
+        logger.error("Crop %s: %s", key, e, exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
 
 @app.route("/api/commit", methods=["POST"])
 def api_commit():
-    data = request.get_json()
-    by_src: dict[str,list] = {}
-    for item in data: by_src.setdefault(item["src_path"],[]).append(item["key"])
+    data = request.get_json(force=True) or []
+    by_src: dict[str, list[str]] = {}
+    for entry in data:
+        by_src.setdefault(entry["src_path"], []).append(entry["key"])
     saved = []
     for sp, keys in by_src.items():
         src = Path(sp)
         if not src.exists():
-            logger.warning(f"Commit: src not found {sp}"); continue
-        with _pending_lock:
-            pending_items = [_pdisk_load(k) for k in keys]
-        pending_items = [p for p in pending_items if p]
-        if not pending_items: continue
-        p = pending_items[0]
+            logger.warning("Commit: Quelle fehlt %s", sp)
+            continue
         try:
-            photos = split_image(src, p["prominence"], p["padding"], p["rotation"])
-            suffix_map = {s: img for img, s in photos}
-            for pi in pending_items:
-                img = suffix_map.get(pi["suffix"])
-                if img is None: continue
-                mc = pi.get("manual_crop")
-                if mc:
-                    iw,ih = img.size
-                    cx=max(0,min(mc["x"],iw-1)); cy=max(0,min(mc["y"],ih-1))
-                    cw=max(1,min(mc["w"],iw-cx)); ch=max(1,min(mc["h"],ih-cy))
-                    img = img.crop((cx,cy,cx+cw,cy+ch))
-                out_name = f"{pi['file']}{pi['suffix']}.jpg"
-                img.save(OUTPUT_DIR / out_name, "JPEG", quality=95)
-                saved.append(out_name)
+            saved_here = []
+            for key in keys:
+                with _pending_lock:
+                    item = _pdisk_load(key)
+                if not item:
+                    continue
+                img = _crop_for_item(item)
+                if img is None:
+                    continue
+                out_name = f"{item['file']}{item.get('out_suffix') or item['suffix']}.jpg"
+                img.save(OUTPUT_DIR / out_name, "JPEG", quality=int(SETTINGS["quality"]))
+                saved_here.append(out_name)
             with _pending_lock:
-                for k in keys: _pdisk_delete(k)
-            done_dir = INPUT_DIR / "done"
-            done_dir.mkdir(exist_ok=True)
-            shutil.move(str(src), done_dir / src.name)
+                _pdisk_clear_for_src(str(src))
+            _move_done(src)
+            saved.extend(saved_here)
+            broadcast({"event": "done", "file": src.name, "saved": saved_here})
         except Exception as e:
-            logger.error(f"Commit {sp}: {e}", exc_info=True)
-    broadcast({"event":"done","file":"Dry-Run","saved":saved})
-    return jsonify({"saved":saved})
+            logger.error("Commit %s: %s", sp, e, exc_info=True)
+            broadcast({"event": "error", "file": src.name, "msg": str(e)})
+    return jsonify({"saved": saved})
+
 
 @app.route("/events")
 def events():
     q: queue.Queue = queue.Queue(maxsize=50)
-    with _clients_lock: _clients.append(q)
+    with _clients_lock:
+        _clients.append(q)
+
     def stream():
         try:
-            for ev in _log[-20:]: yield f"data: {json.dumps(ev)}\n\n"
+            for ev in _log[-20:]:
+                yield f"data: {json.dumps(ev)}\n\n"
             while True:
-                try: ev=q.get(timeout=30); yield f"data: {json.dumps(ev)}\n\n"
-                except queue.Empty: yield ": ping\n\n"
+                try:
+                    ev = q.get(timeout=30)
+                    yield f"data: {json.dumps(ev)}\n\n"
+                except queue.Empty:
+                    yield ": ping\n\n"
         finally:
             with _clients_lock:
-                if q in _clients: _clients.remove(q)
+                if q in _clients:
+                    _clients.remove(q)
+
     return Response(stream(), mimetype="text/event-stream",
-                    headers={"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8080, threaded=True)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), threaded=True)
