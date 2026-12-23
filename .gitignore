@@ -11,3 +11,6 @@ fotos/
 *.tif
 *.tiff
 !docs/*.jpg
+
+# echte Beispielscans (privat, nur lokal)
+beispiele/

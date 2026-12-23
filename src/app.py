@@ -55,6 +55,7 @@ DEFAULTS = {
     "deskew": _env_bool("DESKEW", True),
     "dryrun": _env_bool("DRYRUN", True),
     "quality": int(os.environ.get("JPEG_QUALITY", "95")),
+    "format": os.environ.get("OUTPUT_FORMAT", "jpg").lower(),   # jpg (Qualität 95, 4:4:4) oder png (verlustfrei)
 }
 PARAM_KEYS = ("background", "min_area_pct", "sensitivity", "padding", "rotation", "deskew")
 SETTINGS_FILE = PENDING_DIR / "settings.json"
@@ -249,10 +250,11 @@ def save_directly(src: Path, params: processor.Params) -> list[str]:
         broadcast({"event": "warning", "file": src.name, "msg": "Keine Fotos erkannt, Scan bleibt im Eingang"})
         return []
     saved = []
+    dpi = processor.read_dpi(src)
     for c in res["cuts"]:
-        out_name = f"{src.stem}{c.suffix}.jpg"
-        c.image.save(OUTPUT_DIR / out_name, "JPEG", quality=int(SETTINGS["quality"]))
-        saved.append(out_name)
+        out = processor.save_image(c.image, OUTPUT_DIR / f"{src.stem}{c.suffix}", SETTINGS["format"],
+                                   SETTINGS["quality"], dpi)
+        saved.append(out.name)
     _move_done(src)
     broadcast({"event": "done", "file": src.name, "saved": saved})
     return saved
@@ -499,6 +501,13 @@ main{max-width:1180px;margin:1.5rem auto;padding:0 1.25rem;display:flex;flex-dir
           </select>
         </div>
         <div class="srow">
+          <label>Ausgabeformat</label>
+          <select id="s-fmt">
+            <option value="jpg">JPEG, Qualität 95 (ohne Farbunterabtastung)</option>
+            <option value="png">PNG, verlustfrei (große Dateien)</option>
+          </select>
+        </div>
+        <div class="srow">
           <label>Begradigen</label>
           <div class="tog">
             <label class="toggle"><input type="checkbox" id="s-deskew" checked><span class="sl"></span></label>
@@ -596,12 +605,14 @@ function currentParams() {
     rotation: +$('s-rot').value,
     deskew: $('s-deskew').checked,
     dryrun: $('s-dry').checked,
+    format: $('s-fmt').value,
   };
 }
 function applySettings(d) {
   $('s-bg').value = d.background; sync('pad', d.padding); sync('sens', d.sensitivity);
   $('n-minarea').value = d.min_area_pct; $('s-rot').value = d.rotation;
   $('s-deskew').checked = !!d.deskew; $('s-dry').checked = !!d.dryrun; onDryChange(!!d.dryrun);
+  $('s-fmt').value = d.format || 'jpg';
 }
 fetch('/api/settings').then(r=>r.json()).then(applySettings);
 
@@ -877,6 +888,8 @@ def post_settings():
             SETTINGS[k] = data[k]
     SETTINGS.update(params_from(SETTINGS).to_dict())      # normalisieren (Typen, Wertebereiche)
     SETTINGS["dryrun"] = bool(SETTINGS["dryrun"])
+    SETTINGS["format"] = "png" if str(SETTINGS.get("format", "jpg")).lower() == "png" else "jpg"
+    SETTINGS["quality"] = int(max(50, min(100, int(SETTINGS.get("quality", 95)))))
     save_settings()
     return jsonify({"msg": "OK", "settings": SETTINGS})
 
@@ -1060,6 +1073,7 @@ def api_commit():
             continue
         try:
             saved_here = []
+            dpi = processor.read_dpi(src)
             for key in keys:
                 with _pending_lock:
                     item = _pdisk_load(key)
@@ -1068,9 +1082,9 @@ def api_commit():
                 img = _crop_for_item(item)
                 if img is None:
                     continue
-                out_name = f"{item['file']}{item.get('out_suffix') or item['suffix']}.jpg"
-                img.save(OUTPUT_DIR / out_name, "JPEG", quality=int(SETTINGS["quality"]))
-                saved_here.append(out_name)
+                out = processor.save_image(img, OUTPUT_DIR / f"{item['file']}{item.get('out_suffix') or item['suffix']}",
+                                           SETTINGS["format"], SETTINGS["quality"], dpi)
+                saved_here.append(out.name)
             with _pending_lock:
                 _pdisk_clear_for_src(str(src))
             _move_done(src)

@@ -8,7 +8,8 @@ Klassische Bildverarbeitung, kein ML, läuft auf jedem NAS in Sekundenbruchteile
    Fotos mit weißem Rand auf weißem Hintergrund eine geschlossene Kontur bekommen. Alles, was nicht mit
    dem Hintergrund am Scanrand zusammenhängt, zählt als Foto (füllt Löcher).
 3. Zusammenhängende Flächen -> kleinstes umschließendes gedrehtes Rechteck. Staub fliegt über die
-   Mindestfläche raus, zusammengeklebte Fotos werden per Erosion getrennt.
+   Mindestfläche raus. Fotos, die ohne Spalt aneinanderliegen, werden an ihrer Nahtlinie getrennt
+   (seams.py: scharfe Papierkante / heller oder dunkler Strich in voller Auflösung), Reste per Erosion.
 4. Kantenverfeinerung in voller Auflösung: je Seite werden Stützpunkte senkrecht zur Kante abgetastet,
    der Übergang Hintergrund -> Foto gesucht (subpixelgenau) und eine Gerade robust (RANSAC) gefittet.
    Die Schnittpunkte der vier Geraden sind die Ecken.
@@ -25,6 +26,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
+
+from seams import SeamContext, find_seam, cut_mask, MAX_DEPTH
 
 logger = logging.getLogger("foto-splitter")
 
@@ -216,10 +219,27 @@ def _estimate_background(lab: np.ndarray, mode: str) -> tuple[np.ndarray, float,
     return med.astype(np.float32), sigma, frac
 
 
+def _assumed_background(lab: np.ndarray, mode: str) -> tuple[np.ndarray, float]:
+    """Scannerdeckel weiß oder schwarz? Entscheidet nach dem Scanrand, wenn dort kein sauberer Hintergrund ist."""
+    h, w = lab.shape[:2]
+    b = max(4, int(round(0.02 * min(h, w))))
+    band = np.concatenate([lab[:b].reshape(-1, 3), lab[-b:].reshape(-1, 3),
+                           lab[b:-b, :b].reshape(-1, 3), lab[b:-b, -b:].reshape(-1, 3)]).astype(np.float32)
+    white = np.array([255.0, 128.0, 128.0], dtype=np.float32)
+    black = np.array([0.0, 128.0, 128.0], dtype=np.float32)
+    if mode == "black":
+        return black, 1.5
+    if mode == "white":
+        return white, 1.5
+    nw = float(np.mean(np.linalg.norm(band - white, axis=1) < 12))
+    nk = float(np.mean(np.linalg.norm(band - black, axis=1) < 12))
+    return (black, 1.5) if nk > nw else (white, 1.5)
+
+
 def _foreground_mask(small: np.ndarray, lab: np.ndarray, bg: np.ndarray, sigma: float,
                      sensitivity: int) -> tuple[np.ndarray, float]:
     dist = np.linalg.norm(lab.astype(np.float32) - bg, axis=2)
-    thr = float(np.interp(sensitivity, [0, 50, 100], [45.0, 20.0, 8.0]))
+    thr = float(np.interp(sensitivity, [0, 50, 100], [40.0, 12.0, 6.0]))
     thr = max(thr, 3.5 * sigma + 3.0)
     color = (dist > thr).astype(np.uint8)
 
@@ -271,7 +291,6 @@ def _rects_from_blob(m: np.ndarray, offset: tuple[int, int], min_area: float, mi
         return [(rect, fill, False)]
 
     h, w = m.shape
-    best = None
     r = 1
     max_r = max(2, int(0.12 * min(h, w)))
     while r <= max_r:
@@ -290,18 +309,40 @@ def _rects_from_blob(m: np.ndarray, offset: tuple[int, int], min_area: float, mi
             if pfill < FILL_OK:
                 ok = False
             parts.append((_grow(prect, r), pfill, True))
-        if parts and ok:
+        if parts and ok and len(parts) > 1:
             return parts
-        if parts and (best is None or len(parts) > len(best)):
-            best = parts
         r += max(1, r // 2)
 
-    if best and len(best) > 1:
-        return best
+    # Kein sauberer Schnitt gefunden: lieber die ganze Fläche (mit Hinweis) als Bruchstücke liefern.
     return [(rect, fill, False)]
 
 
-def _find_rects(fg: np.ndarray, min_area: float, min_side: float) -> list:
+def _decompose(m: np.ndarray, offset: tuple[int, int], min_area: float, min_side: float,
+               ctx: SeamContext | None, depth: int) -> list:
+    """Teilt eine Fläche an Nahtlinien (rekursiv) und erst danach, falls nötig, per Erosion."""
+    rect, fill = _rect_of(m, offset)
+    if rect is None:
+        return []
+    if ctx is not None and depth < MAX_DEPTH and min(rect[1]) >= 2 * min_side:
+        seam = find_seam(ctx, rect, m, offset, min_side)
+        if seam is not None:
+            (p0, p1), desc = seam
+            logger.debug("Naht %s", desc)
+            out = []
+            for part in cut_mask(m, offset, p0, p1):
+                n, labels, stats, _ = cv2.connectedComponentsWithStats(part, connectivity=8)
+                for j in range(1, n):
+                    x, y, w, h, a = stats[j]
+                    if a < 0.5 * min_area or min(w, h) < min_side:
+                        continue
+                    sub = (labels[y:y + h, x:x + w] == j).astype(np.uint8)
+                    out.extend(_decompose(sub, (offset[0] + x, offset[1] + y), min_area, min_side, ctx, depth + 1))
+            if len(out) >= 2:
+                return [(r, f, True) for r, f, _ in out]
+    return _rects_from_blob(m, offset, min_area, min_side)
+
+
+def _find_rects(fg: np.ndarray, min_area: float, min_side: float, ctx: SeamContext | None = None) -> list:
     n, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
     out = []
     for i in range(1, n):
@@ -309,7 +350,7 @@ def _find_rects(fg: np.ndarray, min_area: float, min_side: float) -> list:
         if a < min_area or min(w, h) < min_side:
             continue
         m = (labels[y:y + h, x:x + w] == i).astype(np.uint8)
-        for rect, fill, split in _rects_from_blob(m, (x, y), min_area, min_side):
+        for rect, fill, split in _decompose(m, (x, y), min_area, min_side, ctx, 0):
             (cx, cy), (rw, rh), ang = rect
             if rw * rh < min_area or min(rw, rh) < min_side:
                 continue
@@ -460,6 +501,38 @@ def load_image(path: Path | str) -> np.ndarray:
     return cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
 
 
+def read_dpi(path: Path | str) -> tuple[float, float] | None:
+    """dpi-Angabe des Scans (aus JPEG-/TIFF-Metadaten), damit die Ausschnitte dieselbe Druckgröße behalten."""
+    try:
+        with Image.open(path) as pil:
+            dpi = pil.info.get("dpi")
+    except Exception:
+        return None
+    if not dpi or len(dpi) < 2 or float(dpi[0]) < 1:
+        return None
+    return float(dpi[0]), float(dpi[1])
+
+
+def save_image(img: Image.Image, path: Path | str, fmt: str = "jpg", quality: int = 95,
+               dpi: tuple[float, float] | None = None) -> Path:
+    """Speichert einen Ausschnitt ohne Qualitätsverlust über das Nötige hinaus.
+
+    jpg: Qualität (Standard 95) ohne Farbunterabtastung (4:4:4), png: verlustfrei. Die dpi des Scans
+    werden mitgeschrieben, so stimmt die Druckgröße der Einzelfotos."""
+    path = Path(path)
+    fmt = (fmt or "jpg").lower().lstrip(".")
+    opts: dict = {}
+    if dpi:
+        opts["dpi"] = (round(dpi[0]), round(dpi[1]))
+    if fmt == "png":
+        path = path.with_suffix(".png")
+        img.save(path, "PNG", compress_level=6, **opts)
+    else:
+        path = path.with_suffix(".jpg")
+        img.save(path, "JPEG", quality=int(quality), subsampling=0, optimize=True, **opts)
+    return path
+
+
 def detect(img: np.ndarray, params: Params | None = None) -> list[Photo]:
     """Findet alle Fotos auf dem Scan und liefert sie in Leserichtung (Zeilen von oben, dann von links)."""
     params = params or Params()
@@ -472,23 +545,26 @@ def detect(img: np.ndarray, params: Params | None = None) -> list[Photo]:
     bg, sigma, frac = _estimate_background(lab, params.background)
 
     full_quad = np.array([[-0.5, -0.5], [W - 0.5, -0.5], [W - 0.5, H - 0.5], [-0.5, H - 0.5]], dtype=np.float64)
-    # Ein Scannerhintergrund ist sehr gleichmäßig (sigma um 2). Ist der Scanrand bunt oder unruhig,
-    # füllt das Foto den Scan: dann wird der ganze Scan als ein Foto ausgegeben.
+    full_notes: list[str] = []
+    # Ein Scannerhintergrund ist sehr gleichmäßig (sigma um 2). Ist der Scanrand bunt oder unruhig, liegen
+    # Fotos bis an den Scanrand: dann wird der Scannerdeckel als weiß (oder schwarz) angenommen und weiter
+    # gesucht; findet sich nur eine Fläche, füllt ein einzelnes Foto den Scan.
     if frac < 0.35 or sigma > 8.0:
-        logger.info("Scanrand ist kein Scannerhintergrund (sigma %.1f, %.0f %% einheitlich), Foto füllt den Scan",
-                    sigma, frac * 100)
-        return [Photo(1, full_quad, 0.0, 0.3, False, 1.0, ["Foto füllt den Scan, Rand ggf. von Hand zuschneiden"])]
+        bg, sigma = _assumed_background(lab, params.background)
+        full_notes.append("Foto füllt den Scan, Rand ggf. von Hand zuschneiden")
+        logger.info("Scanrand ist kein Scannerhintergrund (%.0f %% einheitlich), nehme L=%.0f an", frac * 100, bg[0])
 
     fg, thr = _foreground_mask(small, lab, bg, sigma, params.sensitivity)
     cover = float(fg.mean())
-    if cover > 0.97:
-        return [Photo(1, full_quad, 0.0, 0.4, False, 1.0, ["Foto füllt den Scan"])]
 
     min_area = params.min_area_pct / 100.0 * h * w
     min_side = 0.015 * max(h, w)
-    rects = _find_rects(fg, min_area, min_side)
+    ctx = SeamContext(img, bg, thr, scale) if cover > 0 else None
+    rects = _find_rects(fg, min_area, min_side, ctx)
     logger.info("Hintergrund L=%.0f sigma=%.1f Schwelle=%.0f, Vordergrund %.0f %%, %d Rechteck(e)",
                 bg[0], sigma, thr, cover * 100, len(rects))
+    if len(rects) <= 1 and cover > 0.97:
+        return [Photo(1, full_quad, 0.0, 0.4, False, 1.0, full_notes or ["Foto füllt den Scan"])]
 
     photos: list[Photo] = []
     for rect, fill, split in rects:
@@ -503,6 +579,7 @@ def detect(img: np.ndarray, params: Params | None = None) -> list[Photo]:
         conf = 0.5 * min(1.0, fill / FILL_OK) + 0.5 * (score if refined else 0.35)
         if split:
             notes.append("aus zusammenhängender Fläche getrennt")
+            conf = min(conf, 0.75)
         if fill < FILL_OK:
             notes.append(f"Fläche nicht sauber rechteckig ({fill:.0%})")
         if not refined:

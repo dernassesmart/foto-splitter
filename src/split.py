@@ -11,7 +11,8 @@ Optionen:
     --rotation GRAD     0, 90, -90, 180 zusätzlich drehen
     --no-deskew         nicht begradigen, nur achsparallel ausschneiden
     --overlay           zusätzlich ein Kontrollbild mit den erkannten Rahmen schreiben
-    --quality N         JPEG-Qualität der Ausgabe (Standard 95)
+    --quality N         JPEG-Qualität der Ausgabe (Standard 95, ohne Farbunterabtastung)
+    --format jpg|png    Ausgabeformat (png = verlustfrei)
 """
 import argparse
 import logging
@@ -23,6 +24,7 @@ import cv2
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import processor  # noqa: E402
+from PIL import Image  # noqa: E402
 
 
 def main() -> int:
@@ -37,9 +39,10 @@ def main() -> int:
     ap.add_argument("--no-deskew", action="store_true")
     ap.add_argument("--overlay", action="store_true")
     ap.add_argument("--quality", type=int, default=95)
-    ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--format", choices=["jpg", "png"], default="jpg")
+    ap.add_argument("-v", "--verbose", action="count", default=0, help="-v Infos, -vv auch Nahtsuche")
     args = ap.parse_args()
-    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s %(message)s")
+    logging.basicConfig(level=logging.DEBUG if args.verbose > 1 else (logging.INFO if args.verbose else logging.WARNING), format="%(levelname)s %(message)s")
 
     src = Path(args.quelle)
     files = sorted(f for f in src.iterdir() if f.suffix.lower() in processor.SUPPORTED) if src.is_dir() else [src]
@@ -55,11 +58,12 @@ def main() -> int:
     for f in files:
         t0 = time.perf_counter()
         img = processor.load_image(f)
+        dpi = processor.read_dpi(f)
         photos = processor.detect(img, params)
         for p in photos:
             crop = processor.extract(img, p, params)
-            name = out / f"{f.stem}{p.suffix}.jpg"
-            cv2.imwrite(str(name), crop, [cv2.IMWRITE_JPEG_QUALITY, args.quality])
+            pil = Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+            name = processor.save_image(pil, out / f"{f.stem}{p.suffix}", args.format, args.quality, dpi)
             w, h = crop.shape[1], crop.shape[0]
             flag = "" if p.confidence >= 0.6 else "  (unsicher: " + "; ".join(p.notes) + ")"
             print(f"  {name.name}: {w}x{h} px, Winkel {p.angle:+.2f}°{flag}")
