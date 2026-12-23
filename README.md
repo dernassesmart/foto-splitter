@@ -59,19 +59,33 @@ Dann http://localhost:8080 öffnen. Scans in `./input` legen oder in der Oberfl�
 ## Deployment auf Synology (Container Manager)
 
 Jeder Push auf `main` lässt GitHub Actions die Tests laufen und baut das Image
-`ghcr.io/dernassesmart/foto-splitter:latest` für AMD64 und ARM64.
+`ghcr.io/dernassesmart/foto-splitter:latest` für AMD64 und ARM64. Das Paket ist öffentlich,
+die Synology braucht kein Login bei ghcr.io. Auf die Synology muss nur eine Datei: `docker-compose.yml`.
 
-1. Container Manager → Projekt → Erstellen, `docker-compose.yml` einfügen
-2. Pfade anpassen:
+1. Freigegebenen Ordner anlegen bzw. die drei Pfade in der `docker-compose.yml` an die eigene Ablage anpassen:
 
 ```yaml
 volumes:
-  - /volume1/photos/scan-eingang:/data/input
-  - /volume1/photos/scan-ausgang:/data/output
-  - /volume1/photos/scan-pending:/data/pending
+  - /volume1/photos/scan-eingang:/data/input     # hier landen die Scans
+  - /volume1/photos/scan-ausgang:/data/output    # hier die geschnittenen Fotos
+  - /volume1/photos/scan-pending:/data/pending   # Vorschau-Zwischenstand + settings.json
 ```
 
-3. Starten, dann http://NAS:8080 öffnen.
+2. Container Manager → Projekt → Erstellen → Name `foto-splitter`, Pfad z. B. `/volume1/docker/foto-splitter`,
+   Quelle „docker-compose.yml hochladen“ (oder „erstellen“ und den Inhalt einfügen) → Weiter → Fertig.
+3. http://NAS:8080 öffnen.
+
+Gibt es das Projekt aus einer älteren Version schon (Variablen `PROMINENCE`/`PADDING`/`ROTATION`): Projekt
+stoppen und löschen, dann wie oben neu anlegen. Die Bind-Mounts bleiben erhalten, es gehen keine Scans verloren.
+
+Neue Version einspielen (nach jedem grünen CI-Lauf), per SSH auf der Synology:
+
+```bash
+# in den Projektordner wechseln
+cd /volume1/docker/foto-splitter
+# neues Image holen und den Container damit neu starten
+sudo docker compose pull && sudo docker compose up -d
+```
 
 Verarbeitete Scans wandern nach `scan-eingang/done`.
 
