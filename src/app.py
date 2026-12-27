@@ -859,7 +859,7 @@ function commitSelected(){
   fetch('/api/commit',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify(sel.map(i=>({key:i.key,src_path:i.src_path})))
   }).then(r=>r.json()).then(r=>{
-    cntPhotos+=r.saved.length; $('st-photos').textContent=cntPhotos;
+    // Zähler „Fotos gespeichert“ pflegen die done-Ereignisse je Scan, hier nicht noch einmal addieren
     log('done','Gespeichert',r.saved.join(', '));
     loadPendingItems();
     btn.disabled=false;btn.textContent='GO — Speichern';
