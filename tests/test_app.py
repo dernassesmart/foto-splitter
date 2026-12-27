@@ -128,6 +128,25 @@ def test_drehen(client):
     assert (out.shape[1], out.shape[0]) == (h, w)
 
 
+def test_vorschaubilder_nachrechnen(client):
+    """Einträge ohne gespeichertes Vorschaubild (ältere Version) blockieren die Liste nicht,
+    sondern werden im Hintergrund nachgerechnet und dann angezeigt."""
+    webapp, c = client
+    c.post("/api/upload", data={"files": (io.BytesIO(_scan_bytes(12, 2)), "alt.jpg")}, content_type="multipart/form-data")
+    items = _wait_items(c, 2)
+    for i in items:
+        d = webapp._pdisk_load(i["key"])
+        d.pop("thumb")
+        webapp._pdisk_save(i["key"], d)
+    t0 = time.time()
+    first = c.get("/api/pending-items").get_json()
+    assert time.time() - t0 < 2 and len(first) < 2
+    items = _wait_items(c, 2)
+    assert all(i["b64"].startswith("data:image/jpeg") for i in items)
+    assert webapp._log[-1]["event"] == "preview" and webapp._log[-1]["file"] == "alt.jpg"
+    c.post("/api/discard", json={"src_paths": [items[0]["src_path"]]})
+
+
 def test_verwerfen(client):
     webapp, c = client
     c.post("/api/upload", data={"files": (io.BytesIO(_scan_bytes(8, 1)), "muell.jpg")}, content_type="multipart/form-data")

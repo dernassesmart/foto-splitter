@@ -370,9 +370,55 @@ class ScanHandler(FileSystemEventHandler):
                 self._busy.discard(p)
 
 
+def _item_payload(item: dict) -> dict | None:
+    """Nur Einträge mit gespeichertem Vorschaubild; die anderen rechnet _backfill_thumbs im Hintergrund nach."""
+    if not item.get("thumb"):
+        return None
+    payload = dict(item)
+    payload["b64"] = payload.pop("thumb")
+    return payload
+
+
+_backfill_lock = threading.Lock()
+
+
+def _backfill_thumbs() -> None:
+    """Vorschaubilder für Einträge ohne thumb (ältere Version) nachrechnen, je Scan gebündelt,
+    höchstens MAX_PARALLEL Erkennungen gleichzeitig; die Oberfläche wird je Scan benachrichtigt."""
+    if not _backfill_lock.acquire(blocking=False):
+        return
+    try:
+        with _pending_lock:
+            todo = [i for i in _pdisk_list_all() if not i.get("thumb")]
+        by_src: dict[str, list[dict]] = {}
+        for i in todo:
+            by_src.setdefault(i["src_path"], []).append(i)
+        for src, group in by_src.items():
+            done = 0
+            with _work_sem:
+                for item in group:
+                    try:
+                        crop = _crop_for_item(item)
+                        if crop is None:
+                            continue
+                        item["size"] = list(crop.size)
+                        item["thumb"] = img_to_b64(crop)
+                        with _pending_lock:
+                            if _pdisk_load(item["key"]):          # inzwischen gelöscht? dann nicht wiederbeleben
+                                _pdisk_save(item["key"], item)
+                                done += 1
+                    except Exception as e:
+                        logger.error("Vorschaubild %s: %s", item.get("key"), e, exc_info=True)
+            if done:
+                broadcast({"event": "preview", "file": Path(src).name, "count": done})
+    finally:
+        _backfill_lock.release()
+
+
 def process_existing() -> None:
     """Beim Start: Scans, die schon im Eingang liegen und noch keine Vorschau haben, verarbeiten."""
     time.sleep(2.0)
+    threading.Thread(target=_backfill_thumbs, daemon=True).start()
     with _pending_lock:
         known = {i["src_path"] for i in _pdisk_list_all()}
     for f in sorted(INPUT_DIR.iterdir()):
@@ -945,29 +991,13 @@ def api_pending():
     return jsonify({"count": len(files)})
 
 
-def _item_payload(item: dict) -> dict | None:
-    if item.get("thumb"):            # gespeichertes Vorschaubild: keine erneute Erkennung nötig
-        payload = dict(item)
-        payload["b64"] = payload.pop("thumb")
-        return payload
-    crop = _crop_for_item(item)
-    if crop is None:
-        return None
-    return {**item, "size": list(crop.size), "b64": img_to_b64(crop)}
-
-
 @app.route("/api/pending-items")
 def api_pending_items():
     with _pending_lock:
         items = _pdisk_list_all()
-    result = []
-    for item in items:
-        try:
-            payload = _item_payload(item)
-            if payload:
-                result.append(payload)
-        except Exception as e:
-            logger.error("Vorschau %s: %s", item.get("key"), e, exc_info=True)
+    result = [p for p in (_item_payload(i) for i in items) if p]
+    if len(result) < len(items):
+        threading.Thread(target=_backfill_thumbs, daemon=True).start()
     return jsonify(result)
 
 
@@ -1058,8 +1088,11 @@ def api_duplicate():
     else:
         return jsonify({"error": "zu viele Kopien"}), 400
     copy = {**item, "key": new_key, "out_suffix": new_suffix, "manual_crop": None, "stamp": int(time.time())}
-    if item.get("manual_crop"):
-        copy.pop("thumb", None)      # Vorschaubild zeigt den Zuschnitt, die Kopie startet ungeschnitten
+    if item.get("manual_crop"):      # Vorschaubild zeigt den Zuschnitt, die Kopie startet ungeschnitten
+        crop = _crop_for_item(copy)
+        if crop is None:
+            return jsonify({"error": "source not found"}), 404
+        copy["size"], copy["thumb"] = list(crop.size), img_to_b64(crop)
     with _pending_lock:
         _pdisk_save(new_key, copy)
     payload = _item_payload(copy)
