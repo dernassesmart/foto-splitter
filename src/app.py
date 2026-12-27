@@ -231,7 +231,7 @@ def store_pending(src: Path, params: processor.Params) -> list[str]:
             "key": key, "file": src.stem, "suffix": c.suffix, "src_path": str(src),
             "size": list(c.image.size), "scan_size": res["size"],
             "params": params.to_dict(), "photo": c.photo.to_dict(), "manual_crop": None,
-            "stamp": int(time.time()),
+            "stamp": int(time.time()), "thumb": img_to_b64(c.image),
         }
         with _pending_lock:
             _pdisk_save(key, item)
@@ -265,21 +265,26 @@ def save_directly(src: Path, params: processor.Params) -> list[str]:
     return saved
 
 
+# Nie mehr als MAX_PARALLEL Scans gleichzeitig erkennen: ein 600-dpi-Scan braucht kurzzeitig ~1 GB RAM.
+_work_sem = threading.BoundedSemaphore(max(1, int(os.environ.get("MAX_PARALLEL", "2"))))
+
+
 def process_scan(path: Path) -> None:
-    broadcast({"event": "start", "file": path.name})
-    try:
-        params = params_from()
-        if SETTINGS["dryrun"]:
-            keys = store_pending(path, params)
-            if keys:
-                broadcast({"event": "preview", "file": path.name, "count": len(keys)})
+    with _work_sem:
+        broadcast({"event": "start", "file": path.name})
+        try:
+            params = params_from()
+            if SETTINGS["dryrun"]:
+                keys = store_pending(path, params)
+                if keys:
+                    broadcast({"event": "preview", "file": path.name, "count": len(keys)})
+                else:
+                    broadcast({"event": "warning", "file": path.name, "msg": "Keine Fotos erkannt"})
             else:
-                broadcast({"event": "warning", "file": path.name, "msg": "Keine Fotos erkannt"})
-        else:
-            save_directly(path, params)
-    except Exception as e:
-        logger.error("Verarbeitung %s: %s", path.name, e, exc_info=True)
-        broadcast({"event": "error", "file": path.name, "msg": str(e)})
+                save_directly(path, params)
+        except Exception as e:
+            logger.error("Verarbeitung %s: %s", path.name, e, exc_info=True)
+            broadcast({"event": "error", "file": path.name, "msg": str(e)})
 
 
 def _wait_stable(path: Path, timeout: float = 180.0) -> bool:
@@ -906,6 +911,10 @@ def api_pending():
 
 
 def _item_payload(item: dict) -> dict | None:
+    if item.get("thumb"):            # gespeichertes Vorschaubild: keine erneute Erkennung nötig
+        payload = dict(item)
+        payload["b64"] = payload.pop("thumb")
+        return payload
     crop = _crop_for_item(item)
     if crop is None:
         return None
@@ -1014,6 +1023,8 @@ def api_duplicate():
     else:
         return jsonify({"error": "zu viele Kopien"}), 400
     copy = {**item, "key": new_key, "out_suffix": new_suffix, "manual_crop": None, "stamp": int(time.time())}
+    if item.get("manual_crop"):
+        copy.pop("thumb", None)      # Vorschaubild zeigt den Zuschnitt, die Kopie startet ungeschnitten
     with _pending_lock:
         _pdisk_save(new_key, copy)
     payload = _item_payload(copy)
@@ -1056,9 +1067,10 @@ def api_crop():
         if crop is None:
             return jsonify({"error": "source not found"}), 404
         item["size"] = list(crop.size)
+        item["thumb"] = img_to_b64(crop)
         with _pending_lock:
             _pdisk_save(key, item)
-        return jsonify({"b64": img_to_b64(crop), "size": item["size"], "manual_crop": item["manual_crop"]})
+        return jsonify({"b64": item["thumb"], "size": item["size"], "manual_crop": item["manual_crop"]})
     except Exception as e:
         logger.error("Crop %s: %s", key, e, exc_info=True)
         return jsonify({"error": str(e)}), 500

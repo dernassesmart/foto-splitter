@@ -19,3 +19,4 @@ services:
       - DRYRUN=1             # 1 = Vorschau in der Web-UI, 0 = sofort speichern
       - JPEG_QUALITY=95      # Ausgabequalität, immer ohne Farbunterabtastung, dpi bleibt
       - OUTPUT_FORMAT=jpg    # jpg | png (verlustfrei, ca. 3x so groß)
+      - MAX_PARALLEL=2       # gleichzeitig verarbeitete Scans (je ~1 GB RAM bei 600 dpi)

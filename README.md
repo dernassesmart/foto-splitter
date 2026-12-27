@@ -104,6 +104,7 @@ Als Umgebungsvariable (Startwert) oder live in der Web-Oberfläche (wird in `PEN
 | `DRYRUN`       | `1`      | 1 = Vorschau in der Oberfläche, dann GO; 0 = sofort speichern (Live) |
 | `JPEG_QUALITY` | `95`     | JPEG-Qualität der Ausgabedateien (immer ohne Farbunterabtastung, dpi des Scans bleibt erhalten) |
 | `OUTPUT_FORMAT`| `jpg`    | `jpg` oder `png` (verlustfrei, etwa dreimal so große Dateien) |
+| `MAX_PARALLEL` | `2`      | so viele Scans werden gleichzeitig erkannt; ein 600-dpi-Scan braucht dabei kurz etwa 1 GB RAM (nur als Umgebungsvariable) |
 
 ## Funktionsweise
 
