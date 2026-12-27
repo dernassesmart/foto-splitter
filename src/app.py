@@ -63,7 +63,11 @@ SETTINGS = dict(DEFAULTS)
 if SETTINGS_FILE.exists():
     try:
         stored = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        SETTINGS.update({k: v for k, v in stored.items() if k in DEFAULTS})
+        if "sensitivity" in stored:
+            SETTINGS.update({k: v for k, v in stored.items() if k in DEFAULTS})
+        else:   # Datei einer älteren Version (prominence statt sensitivity): ignorieren, Startwerte gelten
+            logger.warning("settings.json stammt von einer älteren Version und wird verworfen")
+            SETTINGS_FILE.write_text(json.dumps(SETTINGS, indent=1), encoding="utf-8")
     except Exception as e:
         logger.warning("settings.json unlesbar: %s", e)
 
@@ -172,9 +176,10 @@ def _pdisk_list_all() -> list[dict]:
             continue
         try:
             item = json.loads(p.read_text(encoding="utf-8"))
-            if Path(item.get("src_path", "")).exists():
+            complete = all(k in item for k in ("key", "suffix", "src_path", "params", "photo"))
+            if complete and Path(item.get("src_path", "")).exists():
                 items.append(item)
-            else:
+            else:   # Quelle weg oder Eintrag einer älteren Version
                 p.unlink()
         except Exception:
             pass

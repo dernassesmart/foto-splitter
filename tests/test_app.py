@@ -124,3 +124,28 @@ def test_live_modus(client):
     assert sorted(p.name for p in webapp.OUTPUT_DIR.iterdir() if p.name.startswith("live")) == \
         ["live_foto1.jpg", "live_foto2.jpg", "live_foto3.jpg"]
     c.post("/api/settings", json={"dryrun": True})
+
+
+def test_alte_dateien_der_vorversion_werden_verworfen(tmp_path):
+    """settings.json und Vorschau-Einträge der alten Version (prominence statt sensitivity) dürfen
+    die neue Version nicht steuern: Startwerte aus der Umgebung gelten, alte Einträge verschwinden."""
+    import json
+    import subprocess
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    (pending / "settings.json").write_text(json.dumps({"dryrun": False, "padding": -3, "prominence": 20, "rotation": 0}))
+    scan = tmp_path / "input" / "alt.jpg"
+    scan.parent.mkdir()
+    scan.write_bytes(_scan_bytes(7, 1))
+    (pending / "alt_1.json").write_text(json.dumps({"key": "alt_1", "src_path": str(scan), "crop": [0, 0, 10, 10]}))
+    env = dict(os.environ, INPUT_DIR=str(scan.parent), OUTPUT_DIR=str(tmp_path / "out"),
+               PENDING_DIR=str(pending), DRYRUN="1", PYTHONPATH=str(ROOT / "src"))
+    code = ("import json, os, app; print(json.dumps({'dryrun': app.SETTINGS['dryrun'], "
+            "'sensitivity': app.SETTINGS['sensitivity'], 'items': len(app._pdisk_list_all())}), flush=True); os._exit(0)")
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    state = json.loads(out.stdout.strip().splitlines()[-1])
+    assert state == {"dryrun": True, "sensitivity": 50, "items": 0}
+    assert "älteren Version" in out.stderr
+    assert not (pending / "alt_1.json").exists()
+    assert json.loads((pending / "settings.json").read_text())["sensitivity"] == 50
