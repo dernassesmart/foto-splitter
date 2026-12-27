@@ -197,6 +197,33 @@ def img_to_b64(pil_img: Image.Image, max_w: int = 500) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
+def _rotate_img(img: Image.Image, deg: int) -> Image.Image:
+    """Dreht im Uhrzeigersinn um 90, 180 oder 270 Grad (verlustfrei, nur Pixel umsortieren)."""
+    deg %= 360
+    if deg == 90:
+        return img.transpose(Image.Transpose.ROTATE_270)     # PIL dreht gegen den Uhrzeigersinn
+    if deg == 180:
+        return img.transpose(Image.Transpose.ROTATE_180)
+    if deg == 270:
+        return img.transpose(Image.Transpose.ROTATE_90)
+    return img
+
+
+def _rotate_rect(mc: dict, size: tuple[int, int], deg: int) -> dict:
+    """Rechnet einen manuellen Zuschnitt (x, y, w, h im Bild der Größe size) in das um deg Grad
+    im Uhrzeigersinn gedrehte Bild um."""
+    W, H = size
+    x, y, w, h = (int(mc[k]) for k in ("x", "y", "w", "h"))
+    deg %= 360
+    if deg == 90:
+        return {"x": H - (y + h), "y": x, "w": h, "h": w}
+    if deg == 180:
+        return {"x": W - (x + w), "y": H - (y + h), "w": w, "h": h}
+    if deg == 270:
+        return {"x": y, "y": W - (x + w), "w": h, "h": w}
+    return dict(mc)
+
+
 def _apply_manual_crop(img: Image.Image, mc: dict | None) -> Image.Image:
     if not mc:
         return img
@@ -215,7 +242,8 @@ def _crop_for_item(item: dict, with_manual: bool = True) -> Image.Image | None:
     res = analyse(src, params_from(item.get("params")))
     for c in res["cuts"]:
         if c.suffix == item["suffix"]:
-            return _apply_manual_crop(c.image, item.get("manual_crop")) if with_manual else c.image
+            img = _rotate_img(c.image, int(item.get("rotate") or 0))
+            return _apply_manual_crop(img, item.get("manual_crop")) if with_manual else img
     return None
 
 
@@ -420,11 +448,11 @@ main{max-width:1180px;margin:1.5rem auto;padding:0 1.25rem;display:flex;flex-dir
 .pc.rej{border-color:#e53935;opacity:.4}
 .pc.unsure{border-color:#fb8c00}
 .pc img{width:100%;display:block;max-height:170px;object-fit:contain;background:#f5f5f5;cursor:zoom-in}
-.pc-foot{padding:7px 10px;display:flex;justify-content:space-between;align-items:center;gap:4px}
+.pc-foot{padding:7px 10px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:4px}
 .pc-name{font-size:11px;color:#888;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;line-height:1.4}
 .pc-name b{color:#333;font-weight:600}
 .badge{display:inline-block;font-size:10px;padding:1px 6px;border-radius:99px;background:#fff3e0;color:#e65100;margin-left:4px}
-.ico{border:1px solid #ddd;background:#fff;border-radius:5px;padding:2px 9px;font-size:12px;cursor:pointer;line-height:1.5}
+.ico{border:1px solid #ddd;background:#fff;border-radius:5px;padding:2px 7px;font-size:12px;cursor:pointer;line-height:1.5}
 .ico:hover{background:#f5f5f5}
 .ico.g{border-color:#4caf50;color:#2e7d32}.ico.g:hover{background:#f1f8e9}
 .ico.r{border-color:#e53935;color:#c62828}.ico.r:hover{background:#fef2f2}
@@ -717,10 +745,12 @@ function renderPreview(){
         <img src="${item.b64}" title="Klicken zum Zuschneiden">
         <div class="pc-foot">
           <span class="pc-name"><b>${esc(item.file+(item.out_suffix||item.suffix))}.jpg</b>${unsure?'<span class="badge" title="'+esc(notes)+'">unsicher</span>':''}<br>
-            <span style="color:#aaa">${item.size[0]}×${item.size[1]} px · ${(item.photo.angle>=0?'+':'')+item.photo.angle.toFixed(1)}°${item.manual_crop?' · manuell':''}</span>
+            <span style="color:#aaa">${item.size[0]}×${item.size[1]} px · ${(item.photo.angle>=0?'+':'')+item.photo.angle.toFixed(1)}°${item.manual_crop?' · manuell':''}${item.rotate?' · '+item.rotate+'° gedreht':''}</span>
           </span>
           <div style="display:flex;gap:4px">
             <button class="ico b" title="Zuschneiden">✂</button>
+            <button class="ico" title="90° nach links drehen">↺</button>
+            <button class="ico" title="90° nach rechts drehen">↻</button>
             <button class="ico" title="Kopie anlegen (z. B. wenn zwei Fotos als eins erkannt wurden)">⧉</button>
             <button class="ico g" title="Auswählen">${item.selected?'✓':'+'}</button>
             <button class="ico r" title="Entfernen">✕</button>
@@ -728,7 +758,8 @@ function renderPreview(){
         </div>`;
       div.querySelector('img').onclick=()=>openCrop(item.key);
       const b=div.querySelectorAll('button');
-      b[0].onclick=()=>openCrop(item.key); b[1].onclick=()=>duplicate(item.key); b[2].onclick=()=>toggle(item.key); b[3].onclick=()=>removeItem(item.key);
+      b[0].onclick=()=>openCrop(item.key); b[1].onclick=()=>rotate(item.key,270); b[2].onclick=()=>rotate(item.key,90);
+      b[3].onclick=()=>duplicate(item.key); b[4].onclick=()=>toggle(item.key); b[5].onclick=()=>removeItem(item.key);
       grid.appendChild(div);
     });
     wrap.appendChild(sec);
@@ -741,6 +772,10 @@ function renderPreview(){
 function duplicate(key){
   fetch('/api/duplicate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key})})
     .then(r=>r.json()).then(d=>{ if(d.error){log('error','Kopie',d.error);return;} items[d.key]={...d,selected:true}; renderPreview(); openCrop(d.key); });
+}
+function rotate(key,deg){
+  fetch('/api/rotate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,deg})})
+    .then(r=>r.json()).then(d=>{ if(d.error){log('error','Drehen',d.error);return;} Object.assign(items[key],d); renderPreview(); });
 }
 function toggle(key){items[key].selected=!items[key].selected;renderPreview();}
 function removeItem(key){delete items[key];renderPreview();}
@@ -1047,6 +1082,37 @@ def api_original(key):
         return send_file(buf, mimetype="image/jpeg", download_name=f"{key}.jpg", max_age=0)
     except Exception as e:
         logger.error("Original %s: %s", key, e, exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/rotate", methods=["POST"])
+def api_rotate():
+    """Dreht ein Foto um 90 (rechts), 180 oder 270 (= 90 links) Grad; ein manueller Zuschnitt dreht mit."""
+    data = request.get_json(force=True) or {}
+    key = data.get("key", "")
+    deg = int(data.get("deg", 90)) % 360
+    if deg not in (90, 180, 270):
+        return jsonify({"error": "deg muss 90, 180 oder 270 sein"}), 400
+    with _pending_lock:
+        item = _pdisk_load(key)
+    if not item:
+        return jsonify({"error": "not found"}), 404
+    try:
+        base = _crop_for_item(item, with_manual=False)      # Bild vor dieser Drehung
+        if base is None:
+            return jsonify({"error": "source not found"}), 404
+        if item.get("manual_crop"):
+            item["manual_crop"] = _rotate_rect(item["manual_crop"], base.size, deg)
+        item["rotate"] = (int(item.get("rotate") or 0) + deg) % 360
+        crop = _crop_for_item(item)
+        item["size"] = list(crop.size)
+        item["thumb"] = img_to_b64(crop)
+        with _pending_lock:
+            _pdisk_save(key, item)
+        return jsonify({"b64": item["thumb"], "size": item["size"], "rotate": item["rotate"],
+                        "manual_crop": item["manual_crop"]})
+    except Exception as e:
+        logger.error("Drehen %s: %s", key, e, exc_info=True)
         return jsonify({"error": str(e)}), 500
 
 

@@ -19,6 +19,7 @@ ohne KI-Modell, in wenigen Sekunden je Scan auch auf einem NAS. Die Fotos dürfe
 - Begradigen per perspektivischer Entzerrung, Randkorrektur nach innen oder außen in Pixeln
 - Nummerierung in Leserichtung (`scan_foto1.jpg`, `scan_foto2.jpg`, …)
 - Web-Oberfläche: Vorschau mit erkannten Rahmen, Neu-Schneiden mit anderen Einstellungen, manueller Zuschnitt,
+  Drehen je Foto (↺/↻ in 90°-Schritten, verlustfrei, ein Zuschnitt dreht mit),
   Upload per Drag-and-drop, Live-Modus für vollautomatischen Betrieb
 - Ordner-Watcher: Scan in den Eingangsordner legen genügt (auch per SMB vom Scanner aus)
 

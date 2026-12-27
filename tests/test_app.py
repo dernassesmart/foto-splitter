@@ -103,6 +103,31 @@ def test_ablauf(client):
     assert c.get("/api/pending").get_json()["count"] == 0
 
 
+def test_drehen(client):
+    """Drehung je Foto: Größe tauscht, manueller Zuschnitt dreht mit, gespeichert wird gedreht."""
+    webapp, c = client
+    c.post("/api/upload", data={"files": (io.BytesIO(_scan_bytes(11, 1)), "dreh.jpg")}, content_type="multipart/form-data")
+    item = _wait_items(c, 1)[0]
+    key, (w, h) = item["key"], item["size"]
+    assert w != h
+    r = c.post("/api/rotate", json={"key": key, "deg": 90}).get_json()
+    assert r["rotate"] == 90 and r["size"] == [h, w]
+    # Zuschnitt oben links im gedrehten Bild, dann 90° weiter: er muss oben rechts landen
+    r = c.post("/api/crop", json={"key": key, "x": 0, "y": 0, "w": 100, "h": 50}).get_json()
+    assert r["size"] == [100, 50]
+    r = c.post("/api/rotate", json={"key": key, "deg": 90}).get_json()
+    assert r["rotate"] == 180 and r["size"] == [50, 100]
+    assert r["manual_crop"] == {"x": w - 50, "y": 0, "w": 50, "h": 100}
+    r = c.post("/api/rotate", json={"key": key, "deg": 270}).get_json()      # = 90° links
+    assert r["rotate"] == 90 and r["size"] == [100, 50] and r["manual_crop"] == {"x": 0, "y": 0, "w": 100, "h": 50}
+    assert c.post("/api/rotate", json={"key": key, "deg": 45}).status_code == 400
+    c.post("/api/crop", json={"key": key, "reset": True})
+    r = c.post("/api/commit", json=[{"key": key, "src_path": item["src_path"]}]).get_json()
+    assert r["saved"] == ["dreh_foto1.jpg"]
+    out = cv2.imread(str(webapp.OUTPUT_DIR / "dreh_foto1.jpg"))
+    assert (out.shape[1], out.shape[0]) == (h, w)
+
+
 def test_verwerfen(client):
     webapp, c = client
     c.post("/api/upload", data={"files": (io.BytesIO(_scan_bytes(8, 1)), "muell.jpg")}, content_type="multipart/form-data")
